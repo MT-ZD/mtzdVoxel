@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=mtzd-voxel
+Exec=mtzd-voxel --thumbnail %i %o %s
+MimeType=application/x-mtzdvoxel;

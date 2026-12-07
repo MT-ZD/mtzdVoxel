@@ -1,0 +1,146 @@
+# Linux packages (tarball, AppImage, Flatpak) and a Windows zip and installer for every
+# push to main, kept as workflow artifacts. Publishing them is a separate,
+# manual step: the Release workflow (release.yml).
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push supersedes a build still running.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runners: the binary needs this glibc or newer.
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Smoke test
+        # CPU-only paths (the runner has no GPU for the window): icons from
+        # logo.svg, a glTF export and a thumbnail of a sample document.
+        run: |
+          target/release/mtzd-voxel --write-icons "$RUNNER_TEMP/icons"
+          target/release/mtzd-voxel --export packaging/smoke.mvox "$RUNNER_TEMP/smoke.glb"
+          test -s "$RUNNER_TEMP/smoke.glb"
+          target/release/mtzd-voxel --thumbnail packaging/smoke.mvox "$RUNNER_TEMP/smoke.png" 64
+          test -s "$RUNNER_TEMP/smoke.png"
+      - name: Package
+        run: |
+          # Named after the commit; the Release workflow renames them to the version.
+          label="${GITHUB_SHA::7}"
+          name="mtzd-voxel-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/release/mtzd-voxel LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/mtzd-voxel-$label-linux-${{ matrix.arch }}.tar.gz" "$name"
+          rm -r "dist/$name"
+          packaging/appimage/build.sh target/release/mtzd-voxel "dist/mtzd-voxel-$label-${{ matrix.arch }}.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Flatpak
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder ccache python3-venv
+          # Ubuntu's AppArmor default stops bubblewrap from creating its sandbox.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build
+        run: packaging/flatpak/build.sh --bundle-only
+      - name: Package
+        run: |
+          label="${GITHUB_SHA::7}"
+          mkdir dist
+          mv mtzd-voxel.flatpak "dist/mtzd-voxel-$label-${{ matrix.arch }}.flatpak"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Smoke test
+        # CPU-only paths (the runner has no GPU for the window).
+        run: |
+          target/release/mtzd-voxel.exe --export packaging/smoke.mvox "$RUNNER_TEMP/smoke.glb"
+          test -s "$RUNNER_TEMP/smoke.glb"
+          target/release/mtzd-voxel.exe --thumbnail packaging/smoke.mvox "$RUNNER_TEMP/smoke.png" 64
+          test -s "$RUNNER_TEMP/smoke.png"
+      - name: Package
+        run: |
+          label="${GITHUB_SHA::7}"
+          name="mtzd-voxel-windows-x86_64"
+          mkdir -p "dist/$name"
+          cp target/release/mtzd-voxel.exe LICENSE README.md "dist/$name/"
+          cd dist && 7z a -tzip "mtzd-voxel-$label-windows-x86_64.zip" "$name" >/dev/null && rm -r "$name"
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          $label = $env:GITHUB_SHA.Substring(0, 7)
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          & $iscc /Q "/DAppVersion=$version" "/DBuild=$label" "/DExe=$PWD\target\release\mtzd-voxel.exe" `
+            "/DOutput=mtzd-voxel-$label-windows-x86_64-setup" "/O$PWD\dist" packaging\windows\mtzd-voxel.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Installer smoke test
+        shell: pwsh
+        run: |
+          $setup = Get-Item dist\*-setup.exe
+          $dir = "$env:RUNNER_TEMP\mtzdVoxel"
+          Start-Process $setup -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', "/DIR=$dir"
+          if (-not (Test-Path "$dir\mtzd-voxel.exe")) { throw "exe not installed" }
+          $progid = (Get-ItemProperty 'HKCU:\Software\Classes\.mvox').'(default)'
+          if ($progid -ne 'mtzdVoxel.Document') { throw ".mvox is associated with '$progid'" }
+          $open = (Get-ItemProperty 'HKCU:\Software\Classes\mtzdVoxel.Document\shell\open\command').'(default)'
+          if ($open -ne "`"$dir\mtzd-voxel.exe`" `"%1`"") { throw "open command is '$open'" }
+          Start-Process "$dir\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          # The uninstaller finishes in a copy of itself: give it a moment.
+          for ($i = 0; $i -lt 30 -and (Test-Path 'HKCU:\Software\Classes\mtzdVoxel.Document'); $i++) { Start-Sleep 1 }
+          if (Test-Path 'HKCU:\Software\Classes\mtzdVoxel.Document') { throw "uninstall left the association" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-windows-x86_64
+          path: dist/*
+          if-no-files-found: error

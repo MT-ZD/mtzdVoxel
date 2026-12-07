@@ -1,0 +1,50 @@
+# Flatpak manifest for mtzdVoxel.
+#
+#   ./build.sh            # vendors crates, builds, installs / updates (user)
+#   flatpak run pro.mtzd.MtzdVoxel
+#
+# Flatpak can't export thumbnailers: the app registers one in
+# ~/.local/share/thumbnailers on first start (it runs `flatpak run`).
+app-id: pro.mtzd.MtzdVoxel
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: mtzd-voxel
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Documents, reference images and exports can live anywhere (e.g. other drives).
+  - --filesystem=host
+  # File managers ask the thumbnailer to write its PNG into the host's /tmp.
+  - --filesystem=/tmp
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/mtzd-voxel/cargo
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: mtzd-voxel
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release --locked
+      - install -Dm755 target/release/mtzd-voxel /app/bin/mtzd-voxel
+      - install -Dm644 packaging/pro.mtzd.MtzdVoxel.desktop -t /app/share/applications
+      - install -Dm644 packaging/pro.mtzd.MtzdVoxel.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 packaging/pro.mtzd.MtzdVoxel.xml -t /app/share/mime/packages
+      - install -Dm644 LICENSE -t /app/share/licenses/pro.mtzd.MtzdVoxel
+      - target/release/mtzd-voxel --write-icons /app/share/icons/hicolor
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - packaging/flatpak/build
+          - packaging/flatpak/repo
+          - packaging/flatpak/.flatpak-builder
+          - packaging/flatpak/.venv
+          - mtzd-voxel.flatpak
+      - cargo-sources.json

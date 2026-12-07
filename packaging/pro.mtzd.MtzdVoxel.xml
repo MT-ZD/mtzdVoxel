@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-mtzdvoxel">
+    <comment>mtzdVoxel document</comment>
+    <icon name="pro.mtzd.MtzdVoxel"/>
+    <glob pattern="*.mvox"/>
+    <!-- Zip container with a leading "mimetype" entry. -->
+    <magic priority="80">
+      <match type="string" value="PK\003\004" offset="0">
+        <match type="string" value="mimetypeapplication/x-mtzdvoxel" offset="30"/>
+      </match>
+    </magic>
+  </mime-type>
+</mime-info>

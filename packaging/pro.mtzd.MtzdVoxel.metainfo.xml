@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>pro.mtzd.MtzdVoxel</id>
+  <name>mtzdVoxel</name>
+  <summary>Voxel modeller for game assets with CAD sketches and glTF export</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="pro.mtzd">
+    <name>mtzd</name>
+  </developer>
+  <description>
+    <p>A GPU-accelerated voxel modeller for game assets: set a voxel-per-meter scale, build with brushes, sketch profiles and extrude them CAD-style, paint, add zero-thickness planes and export glTF with generated meshes and UVs.</p>
+  </description>
+  <url type="homepage">https://mtzd.pro</url>
+  <launchable type="desktop-id">pro.mtzd.MtzdVoxel.desktop</launchable>
+  <provides>
+    <binary>mtzd-voxel</binary>
+    <mediatype>application/x-mtzdvoxel</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-07"/>
+  </releases>
+</component>
