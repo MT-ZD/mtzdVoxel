@@ -183,6 +183,9 @@ struct Press {
     button: PointerButton,
     at: Pos2,
     moved: bool,
+    /// Depth of the surface under the pointer at the press (panning keeps
+    /// it under the pointer).
+    depth: Option<f32>,
 }
 
 /// Smooth camera transitions (view presets, framing).
@@ -385,7 +388,9 @@ fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gi
     });
     if let Some((b, p)) = pressed {
         if resp.hovered() && rect.contains(p) && !over_gizmo && matches!(app.drag, Drag::None) && button_navigates(app, b, space) {
-            press = Some(Press { button: b, at: p, moved: false });
+            // (Capped: ground near the horizon would make panning fling.)
+            let depth = app.hover.map(|h| app.camera.depth_of(h.point)).filter(|d| *d > 0.0).map(|d| d.min(app.camera.distance * 3.0));
+            press = Some(Press { button: b, at: p, moved: false, depth });
             app.ui.cam_anim = None;
         }
     }
@@ -395,7 +400,7 @@ fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gi
         }
         if pr.moved {
             if mods.shift || (pr.button == PointerButton::Primary && space) {
-                app.camera.pan(delta.x, delta.y, rect.height());
+                app.camera.pan_at(delta.x, delta.y, rect.height(), pr.depth);
                 app.drag = Drag::Pan;
             } else {
                 app.camera.orbit(delta.x, delta.y);
@@ -423,7 +428,7 @@ fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gi
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let mut f = 1.0;
         if scroll.abs() > 0.0 {
-            f *= (-scroll * 0.0018).exp();
+            f *= (-scroll * 0.0024).exp();
         }
         if (zoom - 1.0).abs() > 1e-4 {
             f /= zoom;
@@ -644,8 +649,17 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
                         poly.pts.push(at);
                     }
                 }
+            } else if app.sketch.draft.is_some() {
+                // Second click: place it.
+                app.place_draft();
             } else {
-                app.drag = Drag::Shape { start: at };
+                // First click: start it (a drag places it on release).
+                // Typing starts in the side named first in X, Y, Z order.
+                let (u, v) = plane.axes();
+                let order = |a: usize| crate::axes::ORDER.iter().position(|x| *x == a);
+                let field = if app.tool == Tool::SketchRect && order(v) < order(u) { 1 } else { 0 };
+                app.sketch.draft = Some(crate::app::ShapeDraft { start: at, fields: Default::default(), field, press_at: pos });
+                app.drag = Drag::Shape;
             }
         }
         Tool::Extrude => {
@@ -949,22 +963,12 @@ fn release(app: &mut App, _mods: egui::Modifiers) {
             let elem = handle.and_then(|(i, h)| app.active_sketch().and_then(|s| s.shapes.get(i)).and_then(|s| crate::constraints::handle_elem(i, s, h)));
             app.sketch.elems = elem.into_iter().collect();
         }
-        Drag::Shape { start } => {
-            let Some(end) = app.sketch.cursor else { return };
-            let shape = match app.tool {
-                Tool::SketchRect => (start.x != end.x && start.y != end.y).then_some(Shape::Rect { a: start.min(end), b: start.max(end) }),
-                Tool::SketchCircle => {
-                    let r = (end - start).length();
-                    (r >= 0.5).then_some(Shape::Circle { c: start, r })
-                }
-                _ => None,
-            };
-            if let (Some(shape), Some(id)) = (shape, app.sketch.active) {
-                app.checkpoint(&format!("Sketch {}", shape.kind_name()));
-                if let Some(s) = app.doc.sketch_mut(id) {
-                    s.shapes.push(shape);
-                    s.visible = true;
-                }
+        Drag::Shape => {
+            // Dragged out in one go: place on release. A click (no real
+            // movement) leaves the draft open for typing or a second click.
+            let dragged = app.sketch.draft.as_ref().zip(app.ui.pointer).is_some_and(|(d, p)| d.press_at.distance(p) > 6.0);
+            if dragged {
+                app.place_draft();
             }
         }
         _ => {}
@@ -1706,8 +1710,11 @@ fn overlay_lines(app: &App, lines: &mut Vec<Line>, top: &mut Vec<Line>, ppp: f32
         let mut draft: Vec<DVec2> = Vec::new();
         let mut closed = true;
         match (&app.drag, app.tool) {
-            (Drag::Shape { start }, Tool::SketchRect) => draft = Shape::Rect { a: *start, b: cur }.outline(),
-            (Drag::Shape { start }, Tool::SketchCircle) => draft = Shape::Circle { c: *start, r: (cur - *start).length() }.outline(),
+            (_, Tool::SketchRect | Tool::SketchCircle) if app.sketch.draft.is_some() => {
+                if let Some((s, _)) = app.draft_shape(cur) {
+                    draft = s.outline();
+                }
+            }
             (_, Tool::SketchPolygon) => {
                 if let Some(p) = &app.sketch.poly {
                     draft = p.pts.clone();
@@ -1773,14 +1780,46 @@ fn overlay_2d(app: &mut App, ui: &Ui, rect: Rect) {
     let pointer = ui.input(|i| i.pointer.hover_pos());
     app.ui.pointer = pointer.filter(|p| rect.contains(*p));
     app.ui.pointer_raw = pointer;
-    // Dimensions while drawing.
-    if let (Drag::Shape { start }, Some(cur), Some(p)) = (&app.drag, app.sketch.cursor, pointer) {
-        let d = cur - *start;
-        let text = match app.tool {
-            Tool::SketchCircle => format!("Ø {}", app.doc.fmt_len(d.length() * 2.0)),
-            _ => format!("{} × {}  ({} × {} vox)", app.doc.fmt_len(d.x.abs()), app.doc.fmt_len(d.y.abs()), d.x.abs(), d.y.abs()),
-        };
-        label(p, text);
+    // Size fields while placing a rectangle / circle: typed values (or the
+    // live size, dimmed) on the shape's edges; the active one is outlined.
+    if let (Some(d), Some(cur), Some(plane)) = (app.sketch.draft.clone(), app.sketch.cursor, app.sketch_plane(None)) {
+        if let Some((shape, _)) = app.draft_shape(cur) {
+            let proj = |q: DVec2| app.project(plane.to_world(q));
+            let (u, v) = plane.axes();
+            let boxes: Vec<(&str, Option<Pos2>, f64)> = match shape {
+                Shape::Rect { a, b } => {
+                    let other_x = if (d.start.x - a.x).abs() < 1e-9 { b.x } else { a.x };
+                    vec![
+                        (crate::axes::name(u), proj(DVec2::new((a.x + b.x) * 0.5, d.start.y)), b.x - a.x),
+                        (crate::axes::name(v), proj(DVec2::new(other_x, (a.y + b.y) * 0.5)), b.y - a.y),
+                    ]
+                }
+                Shape::Circle { c, r } => {
+                    let dir = (cur - c).try_normalize().unwrap_or(DVec2::X);
+                    vec![("Ø", proj(c + dir * r * 0.5), r * 2.0)]
+                }
+                Shape::Polygon { .. } => Vec::new(),
+            };
+            for (i, (name, at, value)) in boxes.into_iter().enumerate() {
+                let Some(at) = at else { continue };
+                let typed = &d.fields[i];
+                let active = d.field == i;
+                let text = if typed.is_empty() { crate::sketch_ops::fmt_num(value) } else if active { format!("{typed}|") } else { typed.clone() };
+                let gn = painter.layout_no_wrap(format!("{name} "), FontId::proportional(10.0), theme::TEXT_DIM);
+                let gv = painter.layout_no_wrap(text, FontId::proportional(theme::FONT_MD), if typed.is_empty() { theme::TEXT_DIM } else { Color32::WHITE });
+                let size = vec2(gn.size().x + gv.size().x + 12.0, gv.size().y.max(gn.size().y) + 6.0);
+                let r = Rect::from_center_size(at, size);
+                painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(0x18, 0x18, 0x1C, 235));
+                painter.rect_stroke(r, 4.0, Stroke::new(if active { 1.5 } else { 1.0 }, if active { theme::ACCENT } else { Color32::from_white_alpha(50) }), egui::StrokeKind::Inside);
+                let y = r.center().y;
+                painter.galley(pos2(r.left() + 6.0, y - gn.size().y * 0.5), gn.clone(), theme::TEXT_DIM);
+                painter.galley(pos2(r.left() + 6.0 + gn.size().x, y - gv.size().y * 0.5), gv, Color32::WHITE);
+            }
+            if let Some(p) = pointer {
+                let many = app.tool == Tool::SketchRect;
+                label(p, format!("Type a size (vox, m, cm){} · click or Enter places · Esc cancels", if many { " · Tab: next side" } else { "" }));
+            }
+        }
     }
     // Handles of the selected shapes, and dimensions.
     if app.tool.is_sketch() {

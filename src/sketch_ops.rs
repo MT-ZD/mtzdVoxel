@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
-use crate::app::App;
+use glam::DVec2;
+
+use crate::app::{App, Tool};
 use crate::constraints::{self, Constraint, Dof, Kind, Picked};
 use crate::sketch::{Shape, Sketch};
 
@@ -237,6 +239,100 @@ impl App {
             }
         }
         t.parse::<f64>().ok()
+    }
+}
+
+impl App {
+    /// The shape the draft makes with the pointer at `cursor`, and the typed
+    /// sizes (width / height, or diameter) that should become dimensions.
+    pub fn draft_shape(&self, cursor: DVec2) -> Option<(Shape, [Option<f64>; 2])> {
+        let d = self.sketch.draft.as_ref()?;
+        let typed = |i: usize| self.parse_length(&d.fields[i]).filter(|v| *v > 0.0);
+        match self.tool {
+            Tool::SketchRect => {
+                let (tw, th) = (typed(0), typed(1));
+                let delta = cursor - d.start;
+                // Typed sizes keep the side the pointer is on.
+                let sx = if delta.x < 0.0 { -1.0 } else { 1.0 };
+                let sy = if delta.y < 0.0 { -1.0 } else { 1.0 };
+                let w = tw.map(|w| w * sx).unwrap_or(delta.x);
+                let h = th.map(|h| h * sy).unwrap_or(delta.y);
+                let end = d.start + DVec2::new(w, h);
+                (w != 0.0 && h != 0.0).then(|| (Shape::Rect { a: d.start.min(end), b: d.start.max(end) }, [tw, th]))
+            }
+            Tool::SketchCircle => {
+                let td = typed(0);
+                let r = td.map(|v| v / 2.0).unwrap_or((cursor - d.start).length());
+                (r >= 0.5).then(|| (Shape::Circle { c: d.start, r }, [td, None]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Place the draft (second click / Enter): add the shape and turn typed
+    /// sizes into dimensions.
+    pub fn place_draft(&mut self) {
+        let Some(cursor) = self.sketch.cursor.or(self.sketch.draft.as_ref().map(|d| d.start)) else { return };
+        let made = self.draft_shape(cursor);
+        self.sketch.draft = None;
+        let (Some((shape, typed)), Some(id)) = (made, self.sketch.active) else {
+            self.notify("Too small: move the pointer or type a size");
+            return;
+        };
+        self.checkpoint(&format!("Sketch {}", shape.kind_name()));
+        let Some(s) = self.doc.sketch_mut(id) else { return };
+        let i = s.shapes.len();
+        let p = |pt| constraints::PointRef { shape: i, pt };
+        match &shape {
+            Shape::Rect { a, b } => {
+                if typed[0].is_some() {
+                    s.constraints.push(Constraint::DistU { a: p(constraints::Pt::Corner(0)), b: p(constraints::Pt::Corner(1)), d: b.x - a.x });
+                }
+                if typed[1].is_some() {
+                    s.constraints.push(Constraint::DistV { a: p(constraints::Pt::Corner(0)), b: p(constraints::Pt::Corner(3)), d: b.y - a.y });
+                }
+            }
+            Shape::Circle { r, .. } => {
+                if typed[0].is_some() {
+                    s.constraints.push(Constraint::Diameter { shape: i, d: r * 2.0 });
+                }
+            }
+            Shape::Polygon { .. } => {}
+        }
+        s.shapes.push(shape);
+        s.visible = true;
+    }
+
+    /// Keys while a draft is open: typing sizes, Tab, Enter, Esc. Every
+    /// key is used (letters are units, not shortcuts).
+    pub fn draft_key(&mut self, key: egui::Key) {
+        use egui::Key;
+        let fields = if self.tool == Tool::SketchRect { 2 } else { 1 };
+        match key {
+            Key::Enter => self.place_draft(),
+            Key::Escape => self.sketch.draft = None,
+            Key::Tab => {
+                if let Some(d) = &mut self.sketch.draft {
+                    d.field = (d.field + 1) % fields;
+                }
+            }
+            Key::Backspace => {
+                if let Some(d) = &mut self.sketch.draft {
+                    d.fields[d.field].pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Typed characters while a draft is open go into its active field.
+    pub fn draft_text(&mut self, text: &str) {
+        let Some(d) = &mut self.sketch.draft else { return };
+        for ch in text.chars() {
+            if ch.is_ascii_digit() || matches!(ch, '.' | ',' | '-' | 'm' | 'c' | 'v' | 'o' | 'x' | ' ') {
+                d.fields[d.field].push(ch);
+            }
+        }
     }
 }
 

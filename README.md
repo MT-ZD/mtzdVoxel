@@ -138,6 +138,7 @@ those settings before, tick **mtzdVoxel** under
 ### Sketches and constraints
 
 - **Sketch mode:** pick a sketch tool, click where the sketch starts and press X, Y or Z for its plane. The tool column and keys switch to the sketch: V edit shapes, R / C / P rectangle, circle, polygon, E extrude, F look at it, Esc back out.
+- **Drawing, CAD style:** click to start a rectangle or circle, then click again to place it, or type its size first (width, Tab, height; or the diameter) in voxels, `m`, `cm` or `mm` and press Enter. Typed sizes become dimensions. Dragging it out in one motion works too; polygons take a click per corner.
 - Shapes have CAD handles (corners, edges, centres, radius, vertices; dragging an edge's middle adds a corner) and numeric fields named after the world axes. Overlapping profiles cut holes.
 - **Constraints:** click handles to pick points and edges, then D dimension (lengths, distances, rectangle sizes, diameters), A align, O coincident or concentric, L lock, = equal, M midpoint, plus parallel and perpendicular. Type a dimension's value in voxels, `m`, `cm` or `mm`, or double-click it later. Dragging and typing go through the solver; the degrees of freedom left show in Properties and fully constrained shapes turn green.
 - **Extrude:** drag the arrow or type a depth, then Add, Cut, Paint, Plane (fill the profile with planes) or Walls (planes along the outline).

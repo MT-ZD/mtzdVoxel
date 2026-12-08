@@ -83,8 +83,8 @@ impl Tool {
             Tool::Picker => "Click a voxel or plane to pick its colour (once, then back to the previous tool)",
             Tool::Plane => "Click or drag to draw zero-thickness planes · On a face or plane they lie flat on it · Right-click erases",
             Tool::SketchSelect => "Click a shape to select it · Drag shapes or their handles · Drag a polygon edge's middle to add a corner · Del deletes",
-            Tool::SketchRect => "Click where the sketch starts, press X, Y or Z for its plane, then drag to draw a rectangle · Esc finishes the sketch",
-            Tool::SketchCircle => "Click where the sketch starts, press X, Y or Z for its plane, then drag from the centre · Esc finishes the sketch",
+            Tool::SketchRect => "Click a corner, then click the opposite one · Or type the size (Tab: next side) and press Enter · Esc cancels",
+            Tool::SketchCircle => "Click the centre, then click the edge · Or type the diameter and press Enter · Esc cancels",
             Tool::SketchPolygon => "Click where the sketch starts and press X, Y or Z · Then click corners · Click the first corner or Enter closes",
             Tool::Extrude => "Drag the arrow to set the depth · Drag elsewhere to orbit · Enter applies",
             Tool::Orbit => "Drag to orbit · Shift+drag pans · Scroll zooms · The middle button orbits with any tool",
@@ -136,8 +136,8 @@ pub enum Drag {
     /// Editing sketch shapes: a handle of one shape, or moving the
     /// selected shapes (`handle` None). `orig` are the shapes before.
     ShapeEdit { handle: Option<(usize, crate::sketch::Handle)>, start: DVec2, orig: Vec<(usize, crate::sketch::Shape)>, changed: bool },
-    /// Drawing a rectangle or circle on the active sketch.
-    Shape { start: DVec2 },
+    /// Pressing to start a rectangle / circle (a drag places it on release).
+    Shape,
     /// Rubber-band voxel selection from screen point `start`.
     BoxSelect { start: egui::Pos2, mode: crate::voxel_select::SelMode },
     /// Build Up: `region` (local cells of one flat same-coloured face
@@ -150,6 +150,19 @@ pub enum Drag {
     Rotate(Box<crate::grab::Rotate>),
     /// Dragging the extrude arrow.
     Extrude { start_depth: i32, grab: f32 },
+}
+
+/// A rectangle or circle being placed, CAD style: the first click set
+/// `start`, the next click (or Enter) places it. `fields` hold typed sizes:
+/// width and height for a rectangle, diameter for a circle.
+#[derive(Clone, Debug)]
+pub struct ShapeDraft {
+    pub start: DVec2,
+    pub fields: [String; 2],
+    /// The field typing goes into.
+    pub field: usize,
+    /// Screen point of the first press (a drag places on release).
+    pub press_at: egui::Pos2,
 }
 
 /// Polygon under construction.
@@ -176,6 +189,11 @@ pub struct SketchState {
     pub hover: Option<(usize, Option<crate::sketch::Handle>)>,
     /// Tool to return to when sketch mode ends.
     pub prev_tool: Option<Tool>,
+    /// Rectangle / circle being placed.
+    pub draft: Option<ShapeDraft>,
+    /// Tab presses taken from egui while placing (they switch size fields
+    /// instead of moving keyboard focus).
+    pub draft_tabs: u32,
     /// Picked points and edges (constraint targets).
     pub elems: Vec<crate::constraints::Elem>,
     /// Selected and hovered constraint (index in the active sketch).
@@ -355,6 +373,7 @@ impl App {
     fn after_history(&mut self, msg: &str) {
         self.drag = Drag::None;
         self.sketch.poly = None;
+        self.sketch.draft = None;
         self.selected.retain(|id| self.doc.get(*id).is_some());
         if self.selected.is_empty() {
             self.select_default_object();
@@ -414,6 +433,7 @@ impl App {
             self.finish_sketch();
         }
         self.sketch.poly = None;
+        self.sketch.draft = None;
         if t.is_sketch() && t != Tool::SketchSelect {
             self.sketch_tool = t;
         }
@@ -496,6 +516,7 @@ impl App {
     /// Stop drawing into the active sketch (it stays in the document).
     pub fn finish_sketch(&mut self) {
         self.sketch.poly = None;
+        self.sketch.draft = None;
         self.sketch.anchor = None;
         self.sketch.selected.clear();
         self.clear_sketch_picks();

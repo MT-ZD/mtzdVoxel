@@ -17,7 +17,7 @@
 //! view front|back|left|right|top|bottom|iso | orbit YAW PITCH DIST [X Y Z]
 //! open FILE | save FILE | export FILE.glb
 //! move X Y | down [right|middle] | up [right|middle] | click X Y [right] | dblclick X Y
-//! drag X1 Y1 X2 Y2 [steps] (left button)
+//! drag X1 Y1 X2 Y2 [steps] (left button) | tap X Y (press + release in one frame)
 //! wmove X Y Z | wclick X Y Z | wdrag X1 Y1 Z1 X2 Y2 Z2 [steps]
 //! mods shift alt ctrl | mods none    (held for following pointer events)
 //! key NAME [ctrl] [shift] [alt] | type TEXT
@@ -93,13 +93,15 @@ impl Session {
         self.app.dev_setup();
         self.t += 1.0 / 30.0;
         let [w, h] = self.size;
-        let raw = egui::RawInput {
+        let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32) / self.scale)),
             time: Some(self.t),
             focused: true,
             events,
             ..Default::default()
         };
+        // Same input filter as the window (eframe's raw_input_hook).
+        self.app.filter_raw_input(&mut raw);
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
         for (id, deltas) in &out.textures_delta.set {
@@ -230,6 +232,9 @@ impl Session {
             let hi = sel.iter().fold(IVec3::MIN, |m, (_, c)| m.max(*c));
             println!("  voxel selection {} cells{}", sel.len(), if sel.is_empty() { String::new() } else { format!(" from {lo} to {hi}") });
         }
+        if let Some(d) = &a.sketch.draft {
+            println!("  draft {:?} fields {:?} field {}", d.start, d.fields, d.field);
+        }
         if let Some(o) = a.gizmo_origin() {
             println!("  gizmo at {o:?} arm {:.2}", a.gizmo_len(o).unwrap_or(0.0));
         }
@@ -245,7 +250,7 @@ impl Session {
         let words = split_words(line);
         let Some(cmd) = words.first().map(|s| s.as_str()) else { return Ok(()) };
         let nums: Vec<f32> = words[1..].iter().filter_map(|w| w.parse().ok()).collect();
-        let world = matches!(cmd, "wmove" | "wclick" | "wdrag");
+        let world = matches!(cmd, "wmove" | "wclick" | "wdrag" | "wtap");
         let base = if world { &cmd[1..] } else { cmd };
         let dims = if world { 3 } else { 2 };
         let pt = |s: &Self, i: usize| -> Result<egui::Pos2, String> {
@@ -345,6 +350,14 @@ impl Session {
                 self.move_to(p);
                 self.button(btn, true);
                 self.button(btn, false);
+                self.frames(2);
+            }
+            // Press and release in the same frame (a quick real click).
+            "tap" => {
+                let p = pt(self, 0)?;
+                self.move_to(p);
+                let ev = |pressed| egui::Event::PointerButton { pos: p, button: btn, pressed, modifiers: self.mods };
+                self.frame(vec![ev(true), ev(false)]);
                 self.frames(2);
             }
             "dblclick" => {

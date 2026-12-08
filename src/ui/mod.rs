@@ -132,7 +132,25 @@ impl UiState {
     }
 }
 
+impl App {
+    /// Before egui sees the input: while a rectangle / circle is being
+    /// placed, Tab switches its size fields instead of moving keyboard focus
+    /// to some widget (which would also swallow the typing that follows).
+    pub fn filter_raw_input(&mut self, raw: &mut egui::RawInput) {
+        if self.sketch.draft.is_none() || !self.tool.is_sketch() {
+            return;
+        }
+        let presses = raw.events.iter().filter(|e| matches!(e, Event::Key { key: Key::Tab, pressed: true, .. })).count();
+        raw.events.retain(|e| !matches!(e, Event::Key { key: Key::Tab, .. }));
+        self.sketch.draft_tabs += presses as u32;
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.filter_raw_input(raw);
+    }
+
     /// Restart into an installed update (Restart in the status bar).
     fn on_exit(&mut self) {
         if self.updater.restart {
@@ -234,6 +252,22 @@ impl App {
         if self.ui.pie.is_some() {
             return;
         }
+        // Placing a rectangle / circle: typing fills its size fields, and
+        // every key belongs to it (letters are units, not shortcuts).
+        if self.sketch.draft.is_some() && self.tool.is_sketch() && self.scope_allowed(ctx, Scope::Canvas) {
+            for _ in 0..std::mem::take(&mut self.sketch.draft_tabs) {
+                self.draft_key(Key::Tab);
+            }
+            let text: String = ctx.input(|i| i.events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.clone()) } else { None }).collect());
+            self.draft_text(&text);
+            for p in presses {
+                if p.mods.command {
+                    continue;
+                }
+                self.draft_key(p.key);
+            }
+            return;
+        }
         for p in presses {
             // While turning with R: axis, typed degrees, Enter, Esc.
             if matches!(&self.drag, Drag::Rotate(r) if r.modal) && !p.mods.command {
@@ -313,9 +347,9 @@ impl App {
                 }
                 true
             }
-            // X / Y / Z choose the plane while there is none (or the sketch
-            // is still empty); afterwards Z is the global X-ray toggle.
-            Key::X | Key::Y | Key::Z if !m.shift && (self.sketch.active.is_none() || (p.key != Key::Z && self.active_sketch().is_some_and(|s| s.shapes.is_empty()))) => {
+            // X / Y / Z choose (or switch) the plane until the sketch has a
+            // shape; afterwards Z is the global X-ray toggle.
+            Key::X | Key::Y | Key::Z if !m.shift && (self.sketch.active.is_none() || self.active_sketch().is_some_and(|s| s.shapes.is_empty())) => {
                 self.choose_sketch_axis(crate::axes::from_key(p.key).unwrap_or(0) as u8);
                 true
             }

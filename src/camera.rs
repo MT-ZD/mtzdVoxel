@@ -71,6 +71,12 @@ impl Ray {
     }
 }
 
+/// Closest the eye gets to the orbit target (voxels).
+pub const MIN_DISTANCE: f32 = 0.5;
+/// Up close, a zoom notch moves at least this share of `NEAR_STEP` voxels
+/// (times the notch's factor), so zooming doesn't crawl near surfaces.
+const NEAR_STEP: f32 = 16.0;
+
 impl Camera {
     /// Unit vector from the target toward the eye.
     pub fn back(&self) -> Vec3 {
@@ -144,20 +150,65 @@ impl Camera {
         self.pitch = (self.pitch + dy * 0.008).clamp(-1.5707, 1.5707);
     }
 
-    /// Pan by a screen delta in points for a viewport `h` points tall.
-    pub fn pan(&mut self, dx: f32, dy: f32, h: f32) {
-        let k = 2.0 * self.half_height() / h.max(1.0);
+    /// Pan by a screen delta in points for a viewport `h` points tall, so a
+    /// point `depth` in front of the eye (along the view) follows
+    /// the pointer; `None` uses the orbit target's depth. Grabbing the
+    /// surface under the pointer keeps panning 1:1 at any zoom, even when
+    /// the target sits right in front of the camera.
+    pub fn pan_at(&mut self, dx: f32, dy: f32, h: f32, depth: Option<f32>) {
+        let half = if self.ortho {
+            self.half_height()
+        } else {
+            depth.unwrap_or(self.distance).max(0.01) * (self.fov * 0.5).tan()
+        };
+        let k = 2.0 * half / h.max(1.0);
         self.target += (-self.right() * dx + self.up() * dy) * k;
     }
 
+    /// Depth along the view of world point `p` (for `pan_at`).
+    pub fn depth_of(&self, p: Vec3) -> f32 {
+        (p - self.eye()).dot(-self.back())
+    }
+
     /// Zoom by `factor` (< 1 moves closer) keeping `anchor` under the cursor.
+    ///
+    /// Perspective zoom moves the eye toward the anchor: by a share of the
+    /// distance far away, but at least `NEAR_STEP` voxels' worth per notch up
+    /// close, so it doesn't crawl as it gets near; it stops just short of the
+    /// surface. Over empty space it flies forward. The orbit centre goes to the
+    /// anchor's depth, so orbiting afterwards turns around what you zoomed to.
     pub fn zoom(&mut self, factor: f32, anchor: Option<Vec3>) {
-        let old = self.distance;
-        self.distance = (self.distance * factor).clamp(0.5, 20000.0);
-        if let Some(a) = anchor {
-            let k = 1.0 - self.distance / old;
-            self.target += (a - self.target) * k;
+        if self.ortho {
+            let old = self.distance;
+            self.distance = (old * factor).clamp(MIN_DISTANCE, 20000.0);
+            if let Some(a) = anchor {
+                let k = 1.0 - self.distance / old;
+                self.target += (a - self.target) * k;
+            }
+            return;
         }
+        let eye = self.eye();
+        let fwd = -self.back();
+        let k = 1.0 - factor;
+        // An anchor behind (or right at) the eye can't be zoomed toward.
+        let anchor = anchor.filter(|a| self.depth_of(*a) > 1e-3);
+        let new_eye = match anchor {
+            Some(a) if factor < 1.0 => {
+                let to = a - eye;
+                let dist = to.length();
+                // Stop just in front of the surface (pointing at something
+                // farther away zooms on toward that).
+                let room = (dist - MIN_DISTANCE).max(0.0);
+                eye + to / dist * (dist * k).max(NEAR_STEP * k).min(room)
+            }
+            // Zoom out: scale the eye's offset from the anchor.
+            Some(a) => a + (eye - a) * factor,
+            None if factor < 1.0 => eye + fwd * (self.distance * k).max(NEAR_STEP * k),
+            None => eye + fwd * self.distance * k,
+        };
+        let depth = anchor.map(|a| (a - new_eye).dot(fwd)).filter(|d| *d > MIN_DISTANCE);
+        self.distance = depth.unwrap_or(self.distance * factor).clamp(MIN_DISTANCE, 20000.0);
+        self.target = new_eye + fwd * self.distance;
     }
 
     /// Fit a box (voxel units) into view.
@@ -194,5 +245,89 @@ mod tests {
         let a = c.ray(Vec2::new(0.1, 0.2), 1.0);
         let b = c.ray(Vec2::new(0.9, 0.7), 1.0);
         assert!(a.dir.dot(b.dir) > 0.9999);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn zooming_in_close_never_passes_the_surface_and_panning_follows_it() {
+        let mut c = Camera::default();
+        let anchor = Vec3::new(4.0, 0.0, 4.0);
+        for _ in 0..60 {
+            c.zoom(0.85, Some(anchor));
+            // In front of what's under the cursor, never through it.
+            assert!((c.eye() - anchor).length() >= MIN_DISTANCE - 1e-3);
+        }
+        // Over empty space it keeps flying forward.
+        let fwd = |c: &Camera| c.eye().dot(-c.back());
+        let before = fwd(&c);
+        c.zoom(0.85, None);
+        assert!(fwd(&c) > before);
+        // Panning at the grabbed surface's depth moves it with the pointer.
+        let c0 = {
+            let mut c = Camera::default();
+            for _ in 0..8 {
+                c.zoom(0.85, Some(anchor));
+            }
+            c
+        };
+        let mut c = c0;
+        let depth = c.depth_of(anchor);
+        assert!(depth > 0.0);
+        c.pan_at(100.0, 0.0, 700.0, Some(depth));
+        let moved = (c.target - c0.target).length();
+        let expected = 100.0 / 700.0 * 2.0 * depth.max(0.01) * (c.fov * 0.5).tan();
+        assert!((moved - expected).abs() < 1e-3 * expected.max(1e-3));
+    }
+}
+
+#[cfg(test)]
+mod zoom_speed_tests {
+    use super::*;
+
+    /// Notches to get from `start` voxels away to within 1 voxel of a
+    /// surface under the cursor.
+    fn notches(start: f32) -> usize {
+        let mut c = Camera::default();
+        let a = c.target;
+        c.distance = start;
+        let f = (-50.0f32 * 0.0024).exp();
+        let mut n = 0;
+        while (c.eye() - a).length() > 1.0 && n < 500 {
+            c.zoom(f, Some(a));
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn zooming_toward_a_surface_does_not_crawl() {
+        assert!(notches(60.0) <= 25, "{}", notches(60.0));
+        assert!(notches(10.0) <= 10, "{}", notches(10.0));
+    }
+
+    #[test]
+    fn zoom_reaches_the_surface_quickly_and_stops_there() {
+        let mut c = Camera::default();
+        let a = c.target;
+        c.distance = 3.0;
+        for _ in 0..5 {
+            c.zoom(0.8, Some(a));
+        }
+        // Got there in a few notches, and stopped just short of it.
+        assert!(((c.eye() - a).length() - MIN_DISTANCE).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zoom_out_then_in_comes_back() {
+        let mut c = Camera::default();
+        let a = c.target + Vec3::new(3.0, -2.0, 1.0);
+        let eye = c.eye();
+        c.zoom(1.25, Some(a));
+        c.zoom(0.8, Some(a));
+        assert!((c.eye() - eye).length() < 1e-3);
     }
 }
