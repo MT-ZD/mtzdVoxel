@@ -109,6 +109,46 @@ impl Default for ExportOptions {
     }
 }
 
+/// Options accepted after `--export IN OUT` (used by the Godot importer).
+pub const CLI_HELP: &str = "options:
+  --vertex-colors       colour by vertex colours instead of a texture atlas
+  --no-greedy           one quad per voxel face
+  --pivot origin|bottom|center
+  --merge               all objects as one mesh
+  --include-hidden      export hidden objects too
+  --padding             1-texel border around atlas islands
+  --power-of-two        power-of-two atlas sizes
+  --separate            .gltf with separate .bin and .png files";
+
+impl ExportOptions {
+    pub fn apply_cli(&mut self, args: &[String]) -> Result<(), String> {
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--vertex-colors" => self.texture = TextureMode::VertexColors,
+                "--atlas" => self.texture = TextureMode::Atlas,
+                "--no-greedy" => self.greedy = false,
+                "--greedy" => self.greedy = true,
+                "--merge" => self.merge = true,
+                "--include-hidden" => self.include_hidden = true,
+                "--padding" => self.padding = true,
+                "--power-of-two" => self.power_of_two = true,
+                "--separate" => self.format = Format::GltfSeparate,
+                "--pivot" => {
+                    self.pivot = match it.next().map(|s| s.as_str()) {
+                        Some("origin") => Pivot::Origin,
+                        Some("bottom") => Pivot::BottomCenter,
+                        Some("center" | "centre") => Pivot::Center,
+                        other => return Err(format!("unknown pivot {other:?}")),
+                    }
+                }
+                other => return Err(format!("unknown option {other}")),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportStats {
     pub objects: usize,

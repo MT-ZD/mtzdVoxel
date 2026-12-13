@@ -159,7 +159,10 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(p) = &mut self.perf {
+            p.record(ui.input(|i| i.unstable_dt), frame.info().cpu_usage);
+        }
         self.frame_ui(ui);
         let title = format!("{}{} — mtzdVoxel", self.doc_name(), if self.dirty { " •" } else { "" });
         if self.last_title != title {

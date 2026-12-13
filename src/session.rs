@@ -78,11 +78,12 @@ pub fn pid_alive(pid: u32) -> bool {
         CloseHandle(h);
         return ok && code == STILL_ACTIVE as u32;
     }
-    #[cfg(not(windows))]
-    if cfg!(target_os = "linux") {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    } else {
-        false
+    #[cfg(target_os = "linux")]
+    return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    // Signal 0 only checks: delivered (or not permitted) means it exists.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 }
 

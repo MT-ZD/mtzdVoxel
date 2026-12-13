@@ -192,7 +192,7 @@ fn shortcuts(ui: &mut Ui) {
             });
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("Also: middle drag orbits (right drag too, away from voxels) · right-click on voxels erases with Build and Plane · right-click on empty space opens the menu · Shift+middle drag pans · Space+drag pans · scroll zooms · arrows nudge the object (Shift: one meter) · Page Up/Down move it vertically · Alt-click picks a colour · Esc finishes a sketch · Enter applies an extrude").size(theme::FONT_SM).color(TEXT_DIM));
+        ui.label(RichText::new(format!("Also: middle drag orbits (right drag too, away from voxels) · right-click on voxels erases with Build and Plane · right-click on empty space opens the menu · Shift+middle drag pans · Space+drag pans · scroll zooms · arrows nudge the object (Shift: one meter) · Page Up/Down move it vertically · {}-click picks a colour · Esc finishes a sketch · Enter applies an extrude", crate::commands::ALT_NAME)).size(theme::FONT_SM).color(TEXT_DIM));
     });
 }
 

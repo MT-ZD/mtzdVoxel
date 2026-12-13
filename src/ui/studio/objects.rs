@@ -88,7 +88,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if widgets::tip(er, "Show / hide", Some("H")).clicked() {
                 action = Some(Box::new(move |app: &mut App| app.toggle_visible(id)));
             }
-            if widgets::tip(lr, "Lock", Some("Ctrl+L")).clicked() {
+            if widgets::tip(lr, "Lock", Some(&format!("{}+L", crate::commands::CTRL_NAME))).clicked() {
                 action = Some(Box::new(move |app: &mut App| app.toggle_locked(id)));
             }
             // Name or rename field.

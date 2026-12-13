@@ -149,7 +149,9 @@ pub enum Drag {
     /// Turning the selection with a gizmo ring.
     Rotate(Box<crate::grab::Rotate>),
     /// Dragging the extrude arrow.
-    Extrude { start_depth: i32, grab: f32 },
+    /// Dragging an extrude arrow: `back` is the one against the normal
+    /// (the second side, or the mirror of a symmetric extrusion).
+    Extrude { start_depth: i32, grab: f32, back: bool },
 }
 
 /// A rectangle or circle being placed, CAD style: the first click set
@@ -257,6 +259,8 @@ pub struct App {
     pub viewport_rect: egui::Rect,
     pub toast: Option<(String, f64)>,
     pub now: f64,
+    /// Frame timing for the status bar (MTZD_PERF=1).
+    pub perf: Option<crate::ui::statusbar::Perf>,
     pub last_title: String,
     pub ui: UiState,
     pub settings: crate::settings::Settings,
@@ -309,6 +313,7 @@ impl App {
             viewport_rect: egui::Rect::NOTHING,
             toast: None,
             now: 0.0,
+            perf: std::env::var_os("MTZD_PERF").map(|_| Default::default()),
             last_title: String::new(),
             ui: UiState::default(),
             settings: Default::default(),

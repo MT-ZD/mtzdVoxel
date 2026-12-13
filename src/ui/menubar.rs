@@ -282,7 +282,7 @@ fn doc_tabs(ui: &mut Ui, app: &mut App) {
         ui.painter().rect_filled(r, CornerRadius::same(5), theme::BG_HOVER);
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::PLUS, egui::FontId::proportional(13.0), if resp.hovered() { theme::TEXT } else { TEXT_DIM });
-    if super::widgets::tip(resp, "New document", Some("Ctrl+N")).clicked() {
+    if super::widgets::tip(resp, "New document", Some(&format!("{}+N", crate::commands::CTRL_NAME))).clicked() {
         app.ui.new_doc.open = true;
     }
     if let Some(i) = activate {

@@ -1,4 +1,5 @@
-# Linux packages (tarball, AppImage, Flatpak) and a Windows zip and installer for every
+# Linux packages (tarball, AppImage, Flatpak), a Windows zip and installer and a
+# macOS disk image for every
 # push to main, kept as workflow artifacts. Publishing them is a separate,
 # manual step: the Release workflow (release.yml).
 name: Build
@@ -52,6 +53,10 @@ jobs:
           tar -C dist -czf "dist/mtzd-voxel-$label-linux-${{ matrix.arch }}.tar.gz" "$name"
           rm -r "dist/$name"
           packaging/appimage/build.sh target/release/mtzd-voxel "dist/mtzd-voxel-$label-${{ matrix.arch }}.AppImage"
+          # The Godot addon is the same for every platform: package it once.
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            (cd godot && zip -qr "../dist/mtzd-voxel-$label-godot-addon.zip" addons/mtzd_voxel)
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.arch }}
@@ -142,5 +147,56 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: binaries-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        # One binary for Apple Silicon and Intel Macs.
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output target/mtzd-voxel \
+            target/aarch64-apple-darwin/release/mtzd-voxel target/x86_64-apple-darwin/release/mtzd-voxel
+          lipo -info target/mtzd-voxel
+      - name: Smoke test
+        # CPU-only paths (the runner has no GPU for the window).
+        run: |
+          target/mtzd-voxel --export packaging/smoke.mvox "$RUNNER_TEMP/smoke.glb"
+          test -s "$RUNNER_TEMP/smoke.glb"
+          target/mtzd-voxel --thumbnail packaging/smoke.mvox "$RUNNER_TEMP/smoke.png" 64
+          test -s "$RUNNER_TEMP/smoke.png"
+      - name: Package
+        run: |
+          label="${GITHUB_SHA::7}"
+          packaging/macos/build.sh target/mtzd-voxel "dist/mtzd-voxel-$label-macos-universal.dmg" "" "$label"
+      - name: Disk image smoke test
+        # The app inside the image runs, and Finder knows the icon and .mvox.
+        run: |
+          mnt=$(hdiutil attach -nobrowse -readonly dist/*.dmg | awk -F'\t' '/Volumes/ {print $NF}')
+          app="$mnt/mtzdVoxel.app"
+          test -f "$app/Contents/Resources/AppIcon.icns"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/mtzd-voxel" --export packaging/smoke.mvox "$RUNNER_TEMP/dmg.glb"
+          test -s "$RUNNER_TEMP/dmg.glb"
+          hdiutil detach "$mnt"
+          # The updater's zip unpacks to the same signed app.
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/zip"
+          codesign --verify --deep --strict "$RUNNER_TEMP/zip/mtzdVoxel.app"
+          test -x "$RUNNER_TEMP/zip/mtzdVoxel.app/Contents/MacOS/mtzd-voxel"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-macos-universal
           path: dist/*
           if-no-files-found: error

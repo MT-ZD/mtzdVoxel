@@ -9,7 +9,7 @@ use crate::app::{App, Tool};
 /// Modifier hints for the current tool: (key, meaning).
 fn modifier_hints(t: Tool) -> &'static [(&'static str, &'static str)] {
     match t {
-        Tool::Select => &[("Shift", "add to selection"), ("Ctrl", "remove from selection")],
+        Tool::Select => &[("Shift", "add to selection"), (crate::commands::CTRL_NAME, "remove from selection")],
         Tool::Build | Tool::Paint | Tool::Plane | Tool::Fill => &[("Alt", "pick colour")],
         _ => &[],
     }
@@ -26,6 +26,34 @@ fn key_chip(ui: &mut Ui, key: &str, text: &str, held: bool) {
     ui.add_space(6.0);
 }
 
+/// Frame pacing for diagnosing slowdowns (shown with MTZD_PERF=1): the
+/// time between frames (what you feel) and the CPU time of the last frame
+/// (the app's own work), over the last 60 frames.
+#[derive(Default)]
+pub struct Perf {
+    dts: std::collections::VecDeque<f32>,
+    cpu: std::collections::VecDeque<f32>,
+}
+
+impl Perf {
+    pub fn record(&mut self, dt: f32, cpu: Option<f32>) {
+        for (q, v) in [(&mut self.dts, Some(dt)), (&mut self.cpu, cpu)] {
+            if let Some(v) = v {
+                if q.len() == 60 {
+                    q.pop_front();
+                }
+                q.push_back(v * 1000.0);
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        let avg = |q: &std::collections::VecDeque<f32>| q.iter().sum::<f32>() / q.len().max(1) as f32;
+        let max = |q: &std::collections::VecDeque<f32>| q.iter().cloned().fold(0.0, f32::max);
+        format!("frame {:.1} ms (max {:.0}) · cpu {:.1} ms (max {:.0})", avg(&self.dts), max(&self.dts), avg(&self.cpu), max(&self.cpu))
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::new().fill(theme::BG_HEADER).inner_margin(egui::Margin::symmetric(10, 0));
     egui::Panel::bottom("status").exact_size(theme::STATUSBAR_H).frame(frame).show(ui, |ui| {
@@ -37,6 +65,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let ui = &mut right;
             ui.spacing_mut().item_spacing.x = 14.0;
             let mono = |s: String| RichText::new(s).size(theme::FONT_SM).color(TEXT_DIM);
+            if let Some(p) = &app.perf {
+                ui.label(RichText::new(p.text()).size(theme::FONT_SM).color(ACCENT))
+                    .on_hover_text("Time between frames and the app's CPU time per frame, over the last 60 frames (MTZD_PERF)");
+            }
             ui.label(mono(format!("{} vox/m · {} voxels", app.doc.vpm, app.doc.voxel_count())));
             let (mesh, export) = app.tri_counts();
             let fmt = |n: usize| {
@@ -98,7 +130,7 @@ fn held(key: &str, m: egui::Modifiers) -> bool {
         "Shift" => m.shift && !m.alt,
         "Alt" => m.alt && !m.shift,
         "Shift+Alt" => m.shift && m.alt,
-        "Ctrl" => m.command || m.ctrl,
+        k if k == crate::commands::CTRL_NAME => m.command || m.ctrl,
         _ => false,
     }
 }

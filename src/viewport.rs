@@ -363,10 +363,15 @@ fn button_navigates(app: &App, b: PointerButton, space: bool) -> bool {
 }
 
 fn near_extrude_handle(app: &App) -> bool {
-    match (extrude_handle(app), app.ui.pointer) {
-        (Some((tip, base)), Some(p)) => dist_to_segment(p, base, tip) < 12.0,
-        _ => false,
-    }
+    extrude_handle_at(app).is_some()
+}
+
+/// The arrow under the pointer: Some(false) the main one, Some(true) the
+/// one against the normal. Tips win over shafts.
+fn extrude_handle_at(app: &App) -> Option<bool> {
+    let p = app.ui.pointer?;
+    let arrows = extrude_handles(app);
+    arrows.iter().find(|(_, tip, _)| p.distance(*tip) < 12.0).or_else(|| arrows.iter().find(|(_, tip, base)| dist_to_segment(p, *base, *tip) < 12.0)).map(|a| a.0)
 }
 
 fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gizmo: bool) {
@@ -663,9 +668,10 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
             }
         }
         Tool::Extrude => {
-            if near_extrude_handle(app) {
+            if let Some(back) = extrude_handle_at(app) {
                 let grab = axis_param(app, ray).unwrap_or(0.0);
-                app.drag = Drag::Extrude { start_depth: app.extrude.depth, grab };
+                let start_depth = if back && app.extrude.sides == crate::sketch::Sides::Two { app.extrude.depth2 } else { app.extrude.depth };
+                app.drag = Drag::Extrude { start_depth, grab, back };
             }
         }
         Tool::Orbit => {}
@@ -915,11 +921,21 @@ fn drag_to(app: &mut App, ray: &Ray, pointer: Option<Pos2>, _mods: egui::Modifie
                 app.drag = Drag::BuildUp { base, obj, region, dir, grab, start, layers: l, button };
             }
         }
-        Drag::Extrude { start_depth, grab } => {
-            let (sd, g) = (*start_depth, *grab);
+        Drag::Extrude { start_depth, grab, back } => {
+            let (sd, g, back) = (*start_depth, *grab, *back);
             if let Some(t) = axis_param(app, ray) {
-                let d = sd + (t - g).round() as i32;
-                app.extrude.depth = if app.extrude.mode == crate::sketch::ExtrudeMode::Plane { 0 } else { d };
+                use crate::sketch::Sides;
+                // The back arrow grows against the normal.
+                let step = (t - g).round() as i32;
+                let d = sd + if back { -step } else { step };
+                let ex = &mut app.extrude;
+                match ex.sides {
+                    _ if ex.mode == crate::sketch::ExtrudeMode::Plane => ex.depth = 0,
+                    Sides::Two if back => ex.depth2 = d.max(0),
+                    Sides::Two => ex.depth = d.max(0),
+                    Sides::Symmetric => ex.depth = d.max(1),
+                    Sides::One => ex.depth = d,
+                }
             }
         }
         _ => {}
@@ -1323,12 +1339,27 @@ fn extrude_axis(app: &App) -> Option<(Vec3, Vec3)> {
     Some((s.plane.to_world((lo + hi) * 0.5), s.plane.normal()))
 }
 
-/// Screen points of the arrow (tip, base).
-fn extrude_handle(app: &App) -> Option<(Pos2, Pos2)> {
-    let (base, n) = extrude_axis(app)?;
-    let d = app.extrude.depth as f32;
-    let len = if d.abs() < 0.5 { 2.0 } else { d };
-    Some((app.project(base + n * len)?, app.project(base)?))
+/// The arrows in world space: (back, base, tip). One side has one arrow;
+/// symmetric and two-sided extrusions also get one against the normal.
+fn extrude_arrows(app: &App) -> Vec<(bool, Vec3, Vec3)> {
+    use crate::sketch::Sides;
+    let Some((base, n)) = extrude_axis(app) else { return Vec::new() };
+    let len = |d: i32| if d == 0 { 2.0 } else { d as f32 };
+    let ex = &app.extrude;
+    let mut out = vec![(false, base, base + n * len(ex.depth))];
+    if ex.mode != crate::sketch::ExtrudeMode::Plane {
+        match ex.sides {
+            Sides::One => {}
+            Sides::Symmetric => out.push((true, base, base - n * len(ex.depth))),
+            Sides::Two => out.push((true, base, base - n * len(ex.depth2))),
+        }
+    }
+    out
+}
+
+/// Screen points of the arrows: (back, tip, base).
+fn extrude_handles(app: &App) -> Vec<(bool, Pos2, Pos2)> {
+    extrude_arrows(app).into_iter().filter_map(|(back, base, tip)| Some((back, app.project(tip)?, app.project(base)?))).collect()
 }
 
 /// Parameter along the extrude axis closest to the pointer ray.
@@ -1492,7 +1523,7 @@ fn update_ghosts(app: &mut App) {
     match sk {
         Some(sk) if !sk.shapes.is_empty() => {
             let ex = app.extrude;
-            let key = hash_of((format!("{:?}", sk.shapes), sk.plane, ex.depth, ex.symmetric, ex.mode as u8));
+            let key = hash_of((format!("{:?}", sk.shapes), sk.plane, ex.depth, ex.depth2, ex.sides as u8, ex.mode as u8));
             app.ghosts.extrude.update(key, |v| {
                 crate::sketch::apply(v, IVec3::ZERO, &sk, &crate::sketch::Extrude { mode: if ex.mode == crate::sketch::ExtrudeMode::Plane { ex.mode } else { crate::sketch::ExtrudeMode::Add }, ..ex }, crate::voxel::rgb(255, 255, 255));
             });
@@ -1738,10 +1769,7 @@ fn overlay_lines(app: &App, lines: &mut Vec<Line>, top: &mut Vec<Line>, ppp: f32
     }
     // Extrude arrow.
     if app.tool == Tool::Extrude {
-        if let Some((base, n)) = extrude_axis(app) {
-            let d = app.extrude.depth as f32;
-            let len = if d.abs() < 0.5 { 2.0 } else { d };
-            let tip = base + n * len;
+        for (_, base, tip) in extrude_arrows(app) {
             top.push(Line::new(base, tip, theme::ACCENT, 3.0 * ppp));
         }
     }
@@ -1929,11 +1957,15 @@ fn overlay_2d(app: &mut App, ui: &Ui, rect: Rect) {
     }
     // Extrude knob and depth.
     if app.tool == Tool::Extrude {
-        if let Some((tip, _)) = extrude_handle(app) {
-            let hot = matches!(app.drag, Drag::Extrude { .. }) || pointer.is_some_and(|p| p.distance(tip) < 12.0);
+        let ex = app.extrude;
+        let under = extrude_handle_at(app);
+        for (back, tip, _) in extrude_handles(app) {
+            let dragging = matches!(app.drag, Drag::Extrude { back: b, .. } if b == back);
+            let hot = dragging || (matches!(app.drag, Drag::None) && under == Some(back));
             painter.circle(tip, if hot { 7.0 } else { 6.0 }, if hot { Color32::WHITE } else { theme::ACCENT }, Stroke::new(1.5, Color32::from_black_alpha(160)));
-            let d = app.extrude.depth;
-            label(tip, format!("{} {} ({d} vox)", app.extrude.mode.label(), app.doc.fmt_len(d.abs() as f64)));
+            let d = if back && ex.sides == crate::sketch::Sides::Two { ex.depth2 } else { ex.depth };
+            let text = format!("{} ({} vox)", app.doc.fmt_len(d.abs() as f64), d.abs());
+            label(tip, if back { text } else { format!("{} {text}", ex.mode.label()) });
         }
     }
     // Brush cell readout while building.

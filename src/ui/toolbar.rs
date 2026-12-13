@@ -86,7 +86,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let b = egui::Button::new(label)
                     .fill(theme::BG_INPUT)
                     .stroke(Stroke::new(1.0, theme::BORDER))
-                    .shortcut_text(RichText::new("Ctrl+K").size(theme::FONT_SM).color(theme::TEXT_FAINT))
+                    .shortcut_text(RichText::new(format!("{}+K", crate::commands::CTRL_NAME)).size(theme::FONT_SM).color(theme::TEXT_FAINT))
                     .min_size(vec2(180.0, 24.0));
                 if ui.add(b).clicked() {
                     app.ui.open_palette();

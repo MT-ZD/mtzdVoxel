@@ -1,14 +1,19 @@
-//! Updates for the Windows build from GitHub Releases.
+//! Updates for the Windows and macOS builds from GitHub Releases.
 //!
 //! CI stamps each build with its commit (`MTZD_COMMIT`, see build.rs).
 //! On start the app asks GitHub whether the latest release's tag is ahead of
-//! that commit; if so it downloads the release's Windows zip, checks it
-//! against the SHA-256 GitHub lists for the asset, and puts the new exe in
-//! place of the running one (Windows lets a running exe be renamed, not
-//! overwritten: it becomes `mtzd-voxel.exe.old`, deleted on the next
-//! start). The new version runs after a restart.
+//! that commit; if so it downloads the release's zip for this platform and
+//! checks it against the SHA-256 GitHub lists for the asset. Then:
 //!
-//! Local builds have no commit and never update themselves.
+//! - Windows: the new exe goes in place of the running one (Windows lets a
+//!   running exe be renamed, not overwritten: it becomes
+//!   `mtzd-voxel.exe.old`, deleted on the next start).
+//! - macOS: the zip holds the signed `mtzdVoxel.app`; it's unpacked next to
+//!   the running bundle and swapped in by renaming (the old bundle is
+//!   deleted right away; the running process keeps its open files).
+//!
+//! The new version runs after a restart. Local builds have no commit and
+//! never update themselves; Linux updates come from the package (Flatpak…).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -16,18 +21,32 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use serde_json::Value;
 
 pub const REPO: &str = "MT-ZD/mtzdVoxel";
-/// The release asset with the Windows build.
-const ASSET_SUFFIX: &str = "-windows-x86_64.zip";
+/// The release asset with this platform's build.
+const ASSET_SUFFIX: &str = if cfg!(target_os = "macos") { "-macos-universal.zip" } else { "-windows-x86_64.zip" };
+const PLATFORM: &str = if cfg!(target_os = "macos") { "macOS" } else { "Windows" };
 const EXE: &str = "mtzd-voxel.exe";
+/// The bundle in the macOS zip.
+const APP: &str = "mtzdVoxel.app";
+/// Hidden folders next to the bundle while it's being replaced.
+const STAGE_PREFIX: &str = ".mtzdVoxel-update-";
 
 /// The commit this binary was built from (CI builds only).
 pub fn commit() -> Option<&'static str> {
     option_env!("MTZD_COMMIT").filter(|c| !c.is_empty())
 }
 
-/// This build can update itself: a Windows build from CI.
+/// This build can update itself: a Windows build from CI, or a macOS one
+/// running from its app bundle.
 pub fn supported() -> bool {
-    cfg!(windows) && commit().is_some()
+    commit().is_some() && (cfg!(windows) || (cfg!(target_os = "macos") && std::env::current_exe().ok().and_then(|e| bundle_of(&e)).is_some()))
+}
+
+/// The `.app` an executable runs from (`X.app/Contents/MacOS/exe`).
+pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app").then(|| app.to_path_buf())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +109,7 @@ impl Updater {
 
     /// Check (and update) in the background; `wake` repaints the window.
     pub fn start(&mut self, manual: bool, wake: impl Fn() + Send + 'static) {
-        let Some(own) = commit() else { return };
+        let Some(own) = commit().filter(|_| supported()) else { return };
         if self.busy() || matches!(self.status, Status::Ready(_)) {
             return;
         }
@@ -130,7 +149,7 @@ fn run(own: &str, exe: &Path, tx: &Sender<Status>) -> Result<Status, Failure> {
     if cmp["status"].as_str() != Some("ahead") {
         return Ok(Status::UpToDate(rel.tag));
     }
-    let asset = rel.asset.ok_or((format!("{} has no Windows build", rel.tag), page.clone()))?;
+    let asset = rel.asset.ok_or((format!("{} has no {PLATFORM} build", rel.tag), page.clone()))?;
     let _ = tx.send(Status::Downloading(rel.tag.clone()));
     let zip = get(&asset.url, (asset.size + (1 << 20)).max(64 << 20)).map_err(|e| (e, page.clone()))?;
     if let Some(want) = &asset.sha256
@@ -138,11 +157,17 @@ fn run(own: &str, exe: &Path, tx: &Sender<Status>) -> Result<Status, Failure> {
     {
         return Err(("the download is damaged (checksum mismatch)".into(), page));
     }
-    let new = extract_exe(&zip).map_err(|e| (e, page.clone()))?;
-    install(exe, &new).map_err(|e| (format!("couldn't replace the program file: {e}"), page))?;
+    if cfg!(target_os = "macos") {
+        let app = bundle_of(exe).ok_or(("mtzdVoxel isn't running from its app bundle".to_string(), page.clone()))?;
+        install_app(&app, &zip).map_err(|e| (format!("couldn't replace the app: {e}"), page))?;
+    } else {
+        let new = extract_exe(&zip).map_err(|e| (e, page.clone()))?;
+        install(exe, &new).map_err(|e| (format!("couldn't replace the program file: {e}"), page))?;
+    }
     Ok(Status::Ready(rel.tag))
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut resp = ureq::get(url)
         .header("User-Agent", "mtzd-voxel-updater")
@@ -150,6 +175,13 @@ pub fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .call()
         .map_err(|e| format!("couldn't reach GitHub: {e}"))?;
     resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| e.to_string())
+}
+
+/// Only the Windows and macOS builds update themselves (and need an HTTP
+/// client).
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn get(_url: &str, _limit: u64) -> Result<Vec<u8>, String> {
+    Err("updates are only built into the Windows and macOS versions".into())
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -201,18 +233,101 @@ pub fn install(exe: &Path, new: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Remove the exe a previous update left behind (it can't delete itself).
+/// Put the `mtzdVoxel.app` from the release zip in place of `app`: unpacked
+/// into a hidden folder beside it (same volume, so the swap is two renames),
+/// then swapped, and the old bundle deleted. Undone when a step fails.
+pub fn install_app(app: &Path, zip: &[u8]) -> Result<(), String> {
+    let parent = app.parent().ok_or("the app has no folder")?;
+    let stage = parent.join(format!("{STAGE_PREFIX}{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let result = (|| {
+        unzip(zip, &stage)?;
+        let new = stage.join(APP);
+        if !new.join("Contents/MacOS/mtzd-voxel").is_file() {
+            return Err(format!("{APP} is missing from the download"));
+        }
+        let old = stage.join("old.app");
+        std::fs::rename(app, &old).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&new, app) {
+            let _ = std::fs::rename(&old, app);
+            return Err(e.to_string());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&stage);
+    result
+}
+
+/// Unpack a zip made by `ditto -c -k` under `dir`, keeping the executable
+/// bits and symlinks of an app bundle.
+fn unzip(zip: &[u8], dir: &Path) -> Result<(), String> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| format!("not a zip: {e}"))?;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = f.enclosed_name() else { return Err(format!("unsafe path in the download: {:?}", f.name())) };
+        let path = dir.join(rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let mode = f.unix_mode();
+        let mut data = Vec::with_capacity(f.size() as usize);
+        std::io::copy(&mut f, &mut data).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
+                let target = String::from_utf8(data).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(target, &path).map_err(|e| e.to_string())?;
+                continue;
+            }
+            std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+            if let Some(m) = mode {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m & 0o7777)).map_err(|e| e.to_string())?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove what a previous update left behind: the old exe (Windows can't
+/// delete a running one), or an interrupted bundle swap's folder (macOS).
 pub fn cleanup() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(old_path(&exe));
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = std::fs::remove_file(old_path(&exe));
+    if let Some(dir) = bundle_of(&exe).as_deref().and_then(Path::parent)
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(STAGE_PREFIX) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
     }
 }
 
-/// Start the (updated) exe after this process exits, with `files` open.
+/// Start the (updated) app after this process exits, with `files` open.
 /// It waits for this process first so it becomes the single instance.
 pub fn relaunch(files: &[PathBuf]) {
     let Ok(exe) = std::env::current_exe() else { return };
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = match bundle_of(&exe) {
+        // Through Launch Services, as a new instance of the swapped bundle.
+        Some(app) if cfg!(target_os = "macos") => {
+            let mut c = std::process::Command::new("open");
+            c.arg("-n").arg(app).arg("--args");
+            c
+        }
+        _ => std::process::Command::new(exe),
+    };
     cmd.arg("--wait-pid").arg(std::process::id().to_string()).args(files);
     if let Err(e) = cmd.spawn() {
         eprintln!("restart after update failed: {e}");
@@ -255,17 +370,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_windows_asset_of_a_release() {
+    fn reads_this_platforms_asset_of_a_release() {
         let v = serde_json::json!({
             "tag_name": "v0.2.1", "html_url": "https://github.com/x/y/releases/tag/v0.2.1",
             "assets": [
                 {"name": "mtzd-voxel-v0.2.1-x86_64.AppImage", "browser_download_url": "https://a/app", "size": 5},
+                {"name": "mtzd-voxel-v0.2.1-macos-universal.dmg", "browser_download_url": "https://a/mac.dmg", "size": 9},
+                {"name": "mtzd-voxel-v0.2.1-macos-universal.zip", "browser_download_url": "https://a/mac.zip", "size": 8, "digest": "sha256:EF01"},
                 {"name": "mtzd-voxel-v0.2.1-windows-x86_64.zip", "browser_download_url": "https://a/win.zip", "size": 7, "digest": "sha256:ABCD"},
             ]
         });
         let r = parse_release(&v).unwrap();
         assert_eq!(r.tag, "v0.2.1");
-        assert_eq!(r.asset, Some(Asset { url: "https://a/win.zip".into(), size: 7, sha256: Some("abcd".into()) }));
+        let want = if cfg!(target_os = "macos") { Asset { url: "https://a/mac.zip".into(), size: 8, sha256: Some("ef01".into()) } } else { Asset { url: "https://a/win.zip".into(), size: 7, sha256: Some("abcd".into()) } };
+        assert_eq!(r.asset, Some(want));
         // No Windows build: no asset, still a release.
         assert_eq!(parse_release(&serde_json::json!({"tag_name": "v1.0.0", "assets": []})).unwrap().asset, None);
         assert!(parse_release(&serde_json::json!({"message": "Not Found"})).is_none());
@@ -314,6 +432,7 @@ mod tests {
     /// own commit is up to date.
     #[test]
     #[ignore]
+    #[cfg(windows)]
     fn updates_from_github() {
         let dir = std::env::temp_dir().join(format!("mtzd-update-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -341,5 +460,56 @@ mod tests {
         if std::env::var_os("GITHUB_SHA").is_none() {
             assert!(commit().is_none() && !supported());
         }
+    }
+
+    #[test]
+    fn finds_the_app_bundle() {
+        let exe = Path::new("/Applications/mtzdVoxel.app/Contents/MacOS/mtzd-voxel");
+        assert_eq!(bundle_of(exe), Some(PathBuf::from("/Applications/mtzdVoxel.app")));
+        assert_eq!(bundle_of(Path::new("/usr/bin/mtzd-voxel")), None);
+        assert_eq!(bundle_of(Path::new("/x/Contents/MacOS/mtzd-voxel")), None);
+    }
+
+    /// The bundle swap, on a fake app made like CI's `ditto -c -k --keepParent`.
+    #[test]
+    #[cfg(unix)]
+    fn swaps_the_app_bundle() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mtzd-update-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("Applications/mtzdVoxel.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/mtzd-voxel"), b"old").unwrap();
+        std::fs::write(app.join("Contents/Old.txt"), b"only in the old one").unwrap();
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let opts = |mode| zip::write::SimpleFileOptions::default().unix_permissions(mode);
+            z.add_directory("mtzdVoxel.app/Contents/MacOS/", opts(0o755)).unwrap();
+            z.start_file("mtzdVoxel.app/Contents/MacOS/mtzd-voxel", opts(0o755)).unwrap();
+            z.write_all(b"new").unwrap();
+            z.start_file("mtzdVoxel.app/Contents/Info.plist", opts(0o644)).unwrap();
+            z.write_all(b"<plist/>").unwrap();
+            z.add_symlink("mtzdVoxel.app/Contents/Link", "Info.plist", opts(0o777)).unwrap();
+            z.finish().unwrap();
+        }
+        install_app(&app, buf.get_ref()).unwrap();
+
+        let exe = app.join("Contents/MacOS/mtzd-voxel");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(app.join("Contents/Link")).unwrap(), b"<plist/>");
+        assert!(!app.join("Contents/Old.txt").exists(), "the old bundle is gone, not merged");
+        let left: Vec<_> = std::fs::read_dir(dir.join("Applications")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("mtzdVoxel.app")], "no staging folder left");
+
+        // A zip without the app changes nothing.
+        let mut empty = std::io::Cursor::new(Vec::new());
+        zip::ZipWriter::new(&mut empty).finish().unwrap();
+        assert!(install_app(&app, empty.get_ref()).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

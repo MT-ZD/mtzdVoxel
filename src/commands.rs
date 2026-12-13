@@ -522,14 +522,20 @@ impl Cmd {
     }
 }
 
+/// The command modifier and Alt as macOS and the others name them.
+pub const CTRL_NAME: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+pub const ALT_NAME: &str = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+
 pub fn format_shortcut(k: &KeyboardShortcut) -> String {
     let m = k.modifiers;
     let mut s = String::new();
     if m.command || m.ctrl {
-        s.push_str("Ctrl+");
+        s.push_str(CTRL_NAME);
+        s.push('+');
     }
     if m.alt {
-        s.push_str("Alt+");
+        s.push_str(ALT_NAME);
+        s.push('+');
     }
     if m.shift {
         s.push_str("Shift+");

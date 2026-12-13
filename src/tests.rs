@@ -35,7 +35,7 @@ fn extrude_cut_and_plane() {
     // Cut a hole down from the top.
     let top = a.new_sketch(SketchPlane { axis: 1, offset: 4 });
     a.doc.sketch_mut(top).unwrap().shapes.push(Shape::Rect { a: DVec2::new(1.0, 1.0), b: DVec2::new(3.0, 3.0) });
-    a.extrude = crate::sketch::Extrude { mode: ExtrudeMode::Cut, depth: -2, symmetric: false };
+    a.extrude = crate::sketch::Extrude { mode: ExtrudeMode::Cut, depth: -2, ..Default::default() };
     a.apply_extrude();
     assert_eq!(a.doc.voxel_count(), 64 - 8);
     let pl = a.new_sketch(SketchPlane { axis: 2, offset: 10 });

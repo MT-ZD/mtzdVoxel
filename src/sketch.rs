@@ -307,18 +307,44 @@ impl ExtrudeMode {
     }
 }
 
+/// Which way an extrusion goes from the sketch plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Sides {
+    /// `depth` layers along the normal (negative: the other way).
+    #[default]
+    One,
+    /// `depth` layers to each side.
+    Symmetric,
+    /// `depth` along the normal and `depth2` against it.
+    Two,
+}
+
+impl Sides {
+    pub const ALL: [Sides; 3] = [Sides::One, Sides::Symmetric, Sides::Two];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sides::One => "One side",
+            Sides::Symmetric => "Symmetric",
+            Sides::Two => "Two sides",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Extrude {
     pub mode: ExtrudeMode,
-    /// Layers along the normal; negative goes the other way.
+    /// Layers along the normal; negative goes the other way (one side).
     pub depth: i32,
-    /// Extend equally to both sides.
-    pub symmetric: bool,
+    pub sides: Sides,
+    /// Layers against the normal, for two sides.
+    pub depth2: i32,
 }
 
 impl Default for Extrude {
     fn default() -> Self {
-        Extrude { mode: ExtrudeMode::Add, depth: 4, symmetric: false }
+        Extrude { mode: ExtrudeMode::Add, depth: 4, sides: Sides::One, depth2: 4 }
     }
 }
 
@@ -326,13 +352,17 @@ impl Extrude {
     /// The normal layers covered, relative to the plane.
     pub fn layers(&self) -> std::ops::Range<i32> {
         let d = self.depth;
-        if self.symmetric {
-            let a = d.abs().max(1);
-            -a..a
-        } else if d >= 0 {
-            0..d.max(1)
-        } else {
-            d..0
+        match self.sides {
+            Sides::Symmetric => {
+                let a = d.abs().max(1);
+                -a..a
+            }
+            Sides::Two => {
+                let (a, b) = (d.max(0), self.depth2.max(0));
+                if a + b == 0 { 0..1 } else { -b..a }
+            }
+            Sides::One if d >= 0 => 0..d.max(1),
+            Sides::One => d..0,
         }
     }
 }
@@ -414,18 +444,33 @@ mod tests {
     }
 
     #[test]
+    fn extrude_sides() {
+        let ex = |depth, sides, depth2| Extrude { mode: ExtrudeMode::Add, depth, sides, depth2 };
+        assert_eq!(ex(3, Sides::One, 9).layers(), 0..3);
+        assert_eq!(ex(-3, Sides::One, 9).layers(), -3..0);
+        assert_eq!(ex(3, Sides::Symmetric, 9).layers(), -3..3);
+        assert_eq!(ex(3, Sides::Two, 5).layers(), -5..3);
+        assert_eq!(ex(0, Sides::Two, 2).layers(), -2..0);
+        assert_eq!(ex(4, Sides::Two, 0).layers(), 0..4);
+        assert_eq!(ex(0, Sides::Two, 0).layers(), 0..1);
+        // Old documents and settings without the new fields still load.
+        let old: Extrude = serde_json::from_str(r#"{"mode":"Cut","depth":2,"symmetric":true}"#).unwrap();
+        assert_eq!((old.mode, old.depth, old.sides), (ExtrudeMode::Cut, 2, Sides::One));
+    }
+
+    #[test]
     fn extrude_add_and_cut() {
         let s = sk(vec![Shape::Rect { a: DVec2::new(0.0, 0.0), b: DVec2::new(2.0, 2.0) }]);
         let mut v = Volume::default();
-        let ex = Extrude { mode: ExtrudeMode::Add, depth: 3, symmetric: false };
+        let ex = Extrude { mode: ExtrudeMode::Add, depth: 3, ..Default::default() };
         assert_eq!(apply(&mut v, IVec3::ZERO, &s, &ex, rgb(1, 1, 1)), 12);
         // Ground plane: layers go up from y = 0.
         assert!(v.solid(IVec3::new(0, 2, 0)));
         assert!(!v.solid(IVec3::new(0, -1, 0)));
-        let cut = Extrude { mode: ExtrudeMode::Cut, depth: 1, symmetric: false };
+        let cut = Extrude { mode: ExtrudeMode::Cut, depth: 1, ..Default::default() };
         apply(&mut v, IVec3::ZERO, &s, &cut, 0);
         assert_eq!(v.voxel_count(), 8);
-        let pl = Extrude { mode: ExtrudeMode::Plane, depth: 0, symmetric: false };
+        let pl = Extrude { mode: ExtrudeMode::Plane, depth: 0, ..Default::default() };
         assert_eq!(apply(&mut v, IVec3::ZERO, &s, &pl, rgb(2, 2, 2)), 4);
         assert_eq!(v.plane_count(), 4);
     }
@@ -434,7 +479,7 @@ mod tests {
     fn walls_follow_the_outline() {
         let s = sk(vec![Shape::Rect { a: DVec2::new(0.0, 0.0), b: DVec2::new(3.0, 2.0) }]);
         let mut v = Volume::default();
-        let ex = Extrude { mode: ExtrudeMode::Walls, depth: 2, symmetric: false };
+        let ex = Extrude { mode: ExtrudeMode::Walls, depth: 2, ..Default::default() };
         // Perimeter 3+3+2+2 = 10 edges, 2 layers tall.
         assert_eq!(apply(&mut v, IVec3::ZERO, &s, &ex, rgb(1, 1, 1)), 20);
         assert_eq!(v.voxel_count(), 0);

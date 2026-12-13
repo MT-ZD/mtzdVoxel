@@ -62,6 +62,15 @@ on start it downloads a newer version in the background and installs it for
 the next start (Restart in the status bar, Help › Check for Updates, or turn
 it off in Preferences).
 
+For macOS 11 or newer there is `mtzd-voxel-<version>-macos-universal.dmg`
+(Apple Silicon and Intel): open it and drag mtzdVoxel into Applications.
+The app isn't notarized, so macOS blocks the first launch: open it once,
+then allow it under System Settings › Privacy & Security › Open Anyway (or
+run `xattr -dr com.apple.quarantine /Applications/mtzdVoxel.app`). Open
+`.mvox` files from File › Open or by dropping them on the window. Like the
+Windows build it updates itself from these releases (it needs to be able to
+write where the app is, e.g. /Applications for an admin user).
+
 ### Flatpak (recommended)
 
 All you need is `flatpak`. The build script does the rest: it adds the
@@ -170,6 +179,15 @@ those settings before, tick **mtzdVoxel** under
 - **glTF export:** GLB, self-contained `.gltf`, or `.gltf` + `.bin` + `.png`; greedy meshing; a UV atlas where single-coloured quads share one texel, identical patterns are stored once and islands are skyline-packed (padding and power-of-two sizes optional), or vertex colours; pivot at the bottom centre, the centre or the world origin.
 - **`.mvox`** is a zip with the document as JSON, run-length encoded objects (voxels, planes, painted faces) and a preview image.
 
+### Godot
+
+The addon in [`godot/addons/mtzd_voxel`](godot/addons/mtzd_voxel) imports
+`.mvox` files directly, the way Godot imports `.blend` files: drop `.mvox`
+documents into the project and they become scenes, re-imported every time
+you save them in mtzdVoxel. It can apply your own material or shader
+(filling in the texture atlas, or using vertex colours for triplanar shaders)
+and generate collision shapes. See [its README](godot/addons/mtzd_voxel/README.md).
+
 ### Finding things
 
 Press **Ctrl+K** for quick actions: every command and tool, found by name or
@@ -180,7 +198,7 @@ Build Up, and "see through" X-ray.
 
     mtzd-voxel [FILE …]                          open files (each in a tab)
     mtzd-voxel --new-window [FILE …]             don't hand the files to a running instance
-    mtzd-voxel --export IN.mvox OUT.glb|OUT.gltf convert to glTF without a window
+    mtzd-voxel --export IN.mvox OUT.glb|OUT.gltf [OPTIONS]  convert to glTF without a window
     mtzd-voxel --thumbnail IN|- OUT|- [SIZE]     PNG preview (CPU only)
     mtzd-voxel --install-desktop                 register launcher, icons, MIME type, thumbnailer
     mtzd-voxel --write-icons DIR                 write the hicolor icon set (packaging)
@@ -193,7 +211,9 @@ listed at the top of [`src/headless.rs`](src/headless.rs); `wclick` /
 `wdrag` take world voxel coordinates.
 
 `--export` writes the format given by the output's extension and prints the
-object and triangle count. It exits with 0 on success, 1 if the export
+object and triangle count. Options: `--vertex-colors`, `--no-greedy`,
+`--pivot origin|bottom|center`, `--merge`, `--include-hidden`, `--padding`,
+`--power-of-two`, and `--separate` (`.gltf` + `.bin` + `.png`). It exits with 0 on success, 1 if the export
 failed, and 2 on a usage error. From the Flatpak, use
 `flatpak run pro.mtzd.MtzdVoxel --export …`.
 

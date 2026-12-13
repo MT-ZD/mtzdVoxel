@@ -93,19 +93,42 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if let Some(i) = args.iter().position(|a| a == "--write-iconset") {
+        // macOS: DIR.iconset for `iconutil -c icns` (packaging).
+        let dir = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("AppIcon.iconset"));
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            for px in [16, 32, 128, 256, 512] {
+                for (scale, name) in [(1, format!("icon_{px}x{px}.png")), (2, format!("icon_{px}x{px}@2x.png"))] {
+                    let png = logo::png(px * scale).ok_or_else(|| std::io::Error::other("logo didn't render"))?;
+                    std::fs::write(dir.join(name), png)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = write() {
+            eprintln!("writing the iconset failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--export") {
-        // --export IN.mvox OUT.glb|OUT.gltf
+        // --export IN.mvox OUT.glb|OUT.gltf [options]
         let (Some(input), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
-            eprintln!("usage: mtzd-voxel --export IN.mvox OUT.glb|OUT.gltf");
+            eprintln!("usage: mtzd-voxel --export IN.mvox OUT.glb|OUT.gltf [options]\n{}", export::CLI_HELP);
             std::process::exit(2);
         };
         let out = std::path::Path::new(out);
+        let mut opts = export::ExportOptions::default();
+        if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf")) {
+            opts.format = export::Format::Gltf;
+        }
+        if let Err(e) = opts.apply_cli(&args[i + 3..]) {
+            eprintln!("{e}\n{}", export::CLI_HELP);
+            std::process::exit(2);
+        }
         let code = match io::load(std::path::Path::new(input)) {
             Ok(doc) => {
-                let mut opts = export::ExportOptions::default();
-                if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf")) {
-                    opts.format = export::Format::Gltf;
-                }
                 match export::export(&doc, &opts, out) {
                     Ok(s) => {
                         println!("{} objects, {} triangles", s.objects, s.triangles);
@@ -195,6 +218,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         // MSAA smooths the anti-aliased overlay meshes (selection, handles).
         multisampling: 4,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
@@ -203,6 +227,8 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::theme::setup(&cc.egui_ctx);
             if let Some(rs) = &cc.wgpu_render_state {
+                let info = rs.adapter.get_info();
+                eprintln!("GPU: {} ({:?}, {:?}, driver {} {})", info.name, info.device_type, info.backend, info.driver, info.driver_info);
                 let gpu = render::Gpu::new(&rs.device, rs.target_format, 4);
                 rs.renderer.write().callback_resources.insert(gpu);
             }
@@ -227,3 +253,27 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests;
+
+/// Presentation settings. MTZD_PRESENT=fifo|mailbox|immediate|novsync
+/// overrides the default (vsync) for diagnosing stutter, e.g. while the
+/// screen is being captured.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut c = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let Ok(mode) = std::env::var("MTZD_PRESENT") {
+        c.surface.present_mode = match mode.to_ascii_lowercase().as_str() {
+            "fifo" | "vsync" => eframe::wgpu::PresentMode::Fifo,
+            "mailbox" => eframe::wgpu::PresentMode::Mailbox,
+            "immediate" => eframe::wgpu::PresentMode::Immediate,
+            "novsync" => eframe::wgpu::PresentMode::AutoNoVsync,
+            other => {
+                eprintln!("MTZD_PRESENT: unknown mode {other} (fifo, mailbox, immediate, novsync)");
+                c.surface.present_mode
+            }
+        };
+        if let Ok(n) = std::env::var("MTZD_FRAME_LATENCY").as_deref().unwrap_or("").parse() {
+            c.surface.desired_maximum_frame_latency = Some(n);
+        }
+        eprintln!("present mode: {:?}", c.surface.present_mode);
+    }
+    c
+}

@@ -73,7 +73,7 @@ fn tool_options(app: &mut App, ui: &mut Ui) {
                 } else {
                     "The box selects the voxels you can see; turn on X-ray (Z) to select through the model."
                 });
-                small(ui, "Drag a box to select (Shift adds, Ctrl removes; click picks one). Shift+D duplicates and moves. Arrows nudge, Page Up/Down vertical, Del deletes, Esc deselects. Right-drag orbits.");
+                small(ui, &format!("Drag a box to select (Shift adds, {} removes; click picks one). Shift+D duplicates and moves. Arrows nudge, Page Up/Down vertical, Del deletes, Esc deselects. Right-drag orbits.", crate::commands::CTRL_NAME));
                 ui.horizontal(|ui| {
                     if ui.add_enabled(n > 0, egui::Button::new(format!("{}  Delete", icon::TRASH))).clicked() {
                         app.delete_voxels();
@@ -83,7 +83,7 @@ fn tool_options(app: &mut App, ui: &mut Ui) {
                     }
                 });
             } else {
-                small(ui, "Click an object, or the size reference, or drag a box to select (Shift adds, Ctrl removes). Arrow keys nudge by a voxel, Shift by a meter, Page Up/Down vertically. M switches to voxel box selection.");
+                small(ui, &format!("Click an object, or the size reference, or drag a box to select (Shift adds, {} removes). Arrow keys nudge by a voxel, Shift by a meter, Page Up/Down vertically. M switches to voxel box selection.", crate::commands::CTRL_NAME));
             }
             ui.add_space(6.0);
             transform_rows(app, ui);
@@ -505,7 +505,7 @@ fn shape_editor(app: &mut App, ui: &mut Ui) {
     let Some(sk) = app.sketch.active.and_then(|id| app.doc.sketch(id)).cloned() else { return };
     let sel: Vec<usize> = app.sketch.selected.iter().copied().filter(|i| *i < sk.shapes.len()).collect();
     if sel.is_empty() {
-        small(ui, "Click a shape to select it; Shift adds. Drag shapes or their handles; Ctrl+A selects all.");
+        small(ui, &format!("Click a shape to select it; Shift adds. Drag shapes or their handles; {}+A selects all.", crate::commands::CTRL_NAME));
         return;
     }
     ui.add_space(4.0);
@@ -613,7 +613,7 @@ fn shape_editor(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if widgets::tip(ui.button(format!("{}  Duplicate", icon::COPY_SIMPLE)), "Duplicate shapes", Some("Ctrl+D")).clicked() {
+        if widgets::tip(ui.button(format!("{}  Duplicate", icon::COPY_SIMPLE)), "Duplicate shapes", Some(&format!("{}+D", crate::commands::CTRL_NAME))).clicked() {
             app.duplicate_shapes();
         }
         if widgets::tip(ui.button(format!("{}  Delete", icon::TRASH)), "Delete shapes", Some("Del")).clicked() {
@@ -746,13 +746,32 @@ fn extrude_options(app: &mut App, ui: &mut Ui) {
         small(ui, hint);
     }
     if app.extrude.mode != ExtrudeMode::Plane {
-        let mut d = app.extrude.depth as f64;
-        let r = widgets::num_field(ui, "Depth", &mut d, Num::default().range(-4096.0, 4096.0).decimals(0).suffix(" vox"), 150.0);
-        if r.changed() {
-            app.extrude.depth = d as i32;
+        use crate::sketch::Sides;
+        widgets::prop_row(ui, "Direction", |ui| {
+            let opts: Vec<(Sides, &str)> = Sides::ALL.iter().map(|s| (*s, s.label())).collect();
+            widgets::segmented(ui, &mut app.extrude.sides, &opts);
+        });
+        let two = app.extrude.sides == Sides::Two;
+        // One side may go either way; the others measure each side outward.
+        let min = if app.extrude.sides == Sides::One { -4096.0 } else { 0.0 };
+        let fields: &[(&str, bool)] = if two { &[("Side 1", false), ("Side 2", true)] } else { &[("Depth", false)] };
+        for &(name, second) in fields {
+            let v = if second { &mut app.extrude.depth2 } else { &mut app.extrude.depth };
+            let mut d = *v as f64;
+            let r = widgets::num_field(ui, name, &mut d, Num::default().range(min, 4096.0).decimals(0).suffix(" vox"), 150.0);
+            if r.changed() {
+                *v = d as i32;
+            }
+            ui.label(RichText::new(app.doc.fmt_len(v.abs() as f64)).size(theme::FONT_SM).color(TEXT_FAINT));
         }
-        ui.label(RichText::new(app.doc.fmt_len(app.extrude.depth.abs() as f64)).size(theme::FONT_SM).color(TEXT_FAINT));
-        ui.checkbox(&mut app.extrude.symmetric, "Both directions");
+        let hint = match app.extrude.sides {
+            Sides::One => "",
+            Sides::Symmetric => "The depth to each side of the sketch plane.",
+            Sides::Two => "Side 1 goes along the arrow, side 2 the other way.",
+        };
+        if !hint.is_empty() {
+            small(ui, hint);
+        }
     }
     if app.extrude.mode != ExtrudeMode::Cut {
         colour_row(app, ui);

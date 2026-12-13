@@ -39,7 +39,7 @@ pub struct Settings {
     pub picker: crate::color::PickerPrefs,
     /// Undo steps kept per document.
     pub undo_limit: usize,
-    /// Windows builds from CI: install newer releases on start.
+    /// Windows and macOS builds from CI: install newer releases on start.
     pub check_updates: bool,
 }
 
