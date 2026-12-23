@@ -206,10 +206,15 @@ pub fn tab_group_header(ui: &mut Ui, tabs: &[&str], active: &mut usize, collapse
 
 /// [`section`] with an icon before the title (Design panel).
 pub fn section_icon<R>(ui: &mut Ui, id: &str, glyph: &str, title: &str, trailing: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    section_icon_default(ui, id, glyph, title, true, trailing, body)
+}
+
+/// [`section_icon`] that starts open or closed.
+pub fn section_icon_default<R>(ui: &mut Ui, id: &str, glyph: &str, title: &str, default_open: bool, trailing: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     // Figma UI3 rhythm: a full-width divider, a 36 px header in sentence
     // case, 8 px between rows and fields, 12 px below the body.
     let id = ui.id().with(("section", id));
-    let mut open = ui.data_mut(|d| *d.get_temp_mut_or(id, true));
+    let mut open = ui.data_mut(|d| *d.get_temp_mut_or(id, default_open));
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
     let p = ui.painter();
@@ -478,11 +483,17 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 
 /// Segmented control; `seg_w` > 0 forces equal segment widths.
 pub fn segmented_sized<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], seg_w: f32) -> bool {
+    let opts: Vec<(T, &str, &str)> = options.iter().map(|(v, l)| (*v, *l, "")).collect();
+    segmented_tips(ui, value, &opts, seg_w)
+}
+
+/// Segmented control with a tooltip per segment (empty: none).
+pub fn segmented_tips<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)], seg_w: f32) -> bool {
     let mut changed = false;
     egui::Frame::new().fill(BG_INPUT).corner_radius(theme::radius()).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.horizontal(|ui| {
-            for (v, label) in options {
+            for (v, label, tip) in options {
                 let sel = *value == *v;
                 let text = RichText::new(*label).size(theme::FONT_SM).color(if sel { Color32::WHITE } else { TEXT_DIM });
                 let b = egui::Button::new(text)
@@ -490,7 +501,11 @@ pub fn segmented_sized<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options:
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(3))
                     .min_size(vec2(seg_w.max(28.0), 18.0));
-                if ui.add(b).clicked() && !sel {
+                let mut r = ui.add(b);
+                if !tip.is_empty() {
+                    r = r.on_hover_text(*tip);
+                }
+                if r.clicked() && !sel {
                     *value = *v;
                     changed = true;
                 }
@@ -659,4 +674,37 @@ pub fn eval_expr(t: &str) -> Option<f64> {
     let v = expr(b, &mut i)?;
     skip(b, &mut i);
     (i == b.len()).then_some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Eyedropper cursor
+// ---------------------------------------------------------------------------
+
+/// Replaces the pointer with an eyedropper whose tip sits on `at`, with a
+/// swatch of the colour a click would pick (`None`: nothing to pick there).
+/// Call it from a painter that draws above the canvas.
+pub fn eyedropper_cursor(ui: &Ui, at: Pos2, sampled: Option<Color32>) {
+    ui.ctx().set_cursor_icon(CursorIcon::None);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("eyedropper_cursor")));
+    // Phosphor's eyedropper points down-left: put its tip on the hotspot.
+    let size = 20.0;
+    let font = egui::FontId::proportional(size);
+    let anchor = at + vec2(-2.0, 2.0);
+    for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
+        painter.text(anchor + d, Align2::LEFT_BOTTOM, icon::EYEDROPPER, font.clone(), Color32::BLACK);
+    }
+    painter.text(anchor, Align2::LEFT_BOTTOM, icon::EYEDROPPER, font, Color32::WHITE);
+    // The colour under the tip.
+    let c = at + vec2(20.0, 18.0);
+    let r = 9.0;
+    match sampled {
+        Some(col) => {
+            painter.circle_filled(c, r, col);
+        }
+        None => {
+            painter.line_segment([c + vec2(-r * 0.6, r * 0.6), c + vec2(r * 0.6, -r * 0.6)], Stroke::new(1.5, Color32::WHITE));
+        }
+    }
+    painter.circle_stroke(c, r, Stroke::new(1.5, Color32::WHITE));
+    painter.circle_stroke(c, r + 1.5, Stroke::new(1.0, Color32::from_black_alpha(200)));
 }

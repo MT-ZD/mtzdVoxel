@@ -14,7 +14,9 @@ const PROJECT_MATERIAL_DOUBLE := "mtzd_voxel/import/double_sided_material"
 const PENDING := "res://.godot/mtzd_voxel_imports.cfg"
 ## Raise when imports would come out differently, so the editor re-imports
 ## every .mvox once (Godot only re-imports when a file or its options change).
-const IMPORT_VERSION := 2
+const IMPORT_VERSION := 3
+## physics/collision: a box around each mesh.
+const COLLISION_BOX := 3
 const MATERIAL_FILTER := "*.tres,*.res,*.material,*.gdshader,*.shader"
 
 
@@ -71,7 +73,8 @@ func _get_import_options(path: String) -> void:
 	# Save each material as an editable .tres in the model's folder
 	# (house/house_voxels.tres); re-imports only update its texture.
 	add_import_option("material/extract", true)
-	add_import_option_advanced(TYPE_INT, "physics/collision", 0, PROPERTY_HINT_ENUM, "None,Static Trimesh,Static Convex")
+	# Values stay as they were (saved in .import files); Box was added last.
+	add_import_option_advanced(TYPE_INT, "physics/collision", COLLISION_BOX, PROPERTY_HINT_ENUM, "None:0,Static Box:3,Static Trimesh:1,Static Convex:2")
 	add_import_option_advanced(TYPE_INT, "physics/layer", 1, PROPERTY_HINT_LAYERS_3D_PHYSICS, "")
 	add_import_option_advanced(TYPE_INT, "physics/mask", 1, PROPERTY_HINT_LAYERS_3D_PHYSICS, "")
 
@@ -135,7 +138,10 @@ func _import_scene(path: String, flags: int, options: Dictionary) -> Object:
 	var known := EditorInterface.get_resource_filesystem().get_filesystem_path(dir) != null
 	var wrote := false
 	if options.get("textures/extract", true):
-		wrote = _extract_textures(root, path, known)
+		var t := _extract_textures(root, path, known)
+		wrote = t.wrote
+		# A new atlas file: imported by the next scan, then this model again.
+		known = known and not t.missing
 	var extract_materials: bool = options.get("material/extract", true)
 	if extract_materials or single != null or double != null:
 		wrote = _apply_materials(root, path, single, double, options.get("material/texture_parameter", ""), extract_materials, known) or wrote
@@ -143,19 +149,27 @@ func _import_scene(path: String, flags: int, options: Dictionary) -> Object:
 	_set_pending(path, pending)
 	if pending:
 		_reimport_after_scan.call_deferred(path, dir)
-	var collision: int = options.get("physics/collision", 0)
+	var collision: int = options.get("physics/collision", COLLISION_BOX)
 	if collision != 0:
-		_add_collision(root, collision == 2, options.get("physics/layer", 1), options.get("physics/mask", 1))
+		_add_collision(root, collision, options.get("physics/layer", 1), options.get("physics/mask", 1))
 	return root
 
 
 ## Saves the embedded atlas images as PNGs in a folder named after the
-## source (res://models/house.mvox → res://models/house/house_atlas.png),
-## imports them, and points the materials at the imported textures.
-static func _extract_textures(root: Node, path: String, known: bool) -> bool:
+## source (res://models/house.mvox → res://models/house/house_atlas.png)
+## and points the materials at their textures. Returns whether it wrote
+## any, and whether one isn't imported yet (the material keeps the
+## embedded copy until the model re-imports).
+##
+## Nothing is imported during this import: importing the PNG from here
+## makes the editor reload the open scenes before this model is saved, so
+## they keep the old mesh or atlas. Changed PNGs re-import once this
+## import is over, which updates the texture everywhere.
+static func _extract_textures(root: Node, path: String, known: bool) -> Dictionary:
 	var dir := path.get_basename()
 	var stem := path.get_file().get_basename()
 	var done := {}
+	var missing := false
 	for node in _mesh_nodes(root):
 		var mesh = node.mesh
 		var importer: bool = mesh is ImporterMesh
@@ -167,18 +181,22 @@ static func _extract_textures(root: Node, path: String, known: bool) -> bool:
 			if not done.has(tex):
 				var file := dir.path_join("%s_atlas%s.png" % [stem, "" if done.is_empty() else "_%d" % done.size()])
 				done[tex] = _save_texture(tex.get_image(), file, known)
+				if done[tex] == null:
+					missing = true
 			if done[tex] != null:
 				mat.albedo_texture = done[tex]
-	return not done.is_empty()
+	return {"wrote": not done.is_empty(), "missing": missing}
 
 
 ## Writes the PNG (only if its pixels changed, so an unchanged atlas
-## doesn't re-import) and, if its folder is known, imports it.
-static func _save_texture(image: Image, file: String, import_now: bool) -> Texture2D:
+## doesn't re-import). Returns its texture if it was imported before
+## (re-imported after this import if it changed), else null.
+static func _save_texture(image: Image, file: String, known: bool) -> Texture2D:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(file.get_base_dir()))
 	var png := image.save_png_to_buffer()
 	var old := FileAccess.get_file_as_bytes(file) if FileAccess.file_exists(file) else PackedByteArray()
-	if old != png:
+	var changed := old != png
+	if changed:
 		var f := FileAccess.open(file, FileAccess.WRITE)
 		if f == null:
 			push_error("mtzdVoxel: can't write %s: %s" % [file, error_string(FileAccess.get_open_error())])
@@ -195,11 +213,24 @@ static func _save_texture(image: Image, file: String, import_now: bool) -> Textu
 		cfg.set_value("params", "mipmaps/generate", false)
 		cfg.set_value("params", "detect_3d/compress_to", 0)
 		cfg.save(file + ".import")
-	if not import_now:
+	var efs := EditorInterface.get_resource_filesystem()
+	if not known or efs.get_file_type(file).is_empty() or not ResourceLoader.exists(file):
 		return null
-	EditorInterface.get_resource_filesystem().update_file(file)
-	_import_helper().append_import_external_resource(file)
+	if changed:
+		_reimport_when_idle.call_deferred(file)
+	# The texture as it is now; the scene stores only its path.
 	return load(file) as Texture2D
+
+
+## Re-imports a file once the editor has finished importing (Godot then
+## reloads the texture in place, in every open scene and material).
+static func _reimport_when_idle(file: String) -> void:
+	var efs := EditorInterface.get_resource_filesystem()
+	var tree := Engine.get_main_loop() as SceneTree
+	while efs.is_importing() or efs.is_scanning():
+		await tree.process_frame
+	efs.update_file(file)
+	efs.reimport_files(PackedStringArray([file]))
 
 
 ## Records that a model was imported by this importer version, and whether
@@ -224,10 +255,16 @@ static func finish_pending() -> void:
 		cfg.load(PENDING)
 		var paths := PackedStringArray()
 		for p in _find_mvox(efs.get_filesystem()):
+			# (Never imported yet: the editor is importing it anyway.)
+			if not FileAccess.file_exists(p + ".import") or efs.get_file_type(p).is_empty():
+				continue
 			if cfg.get_value("pending", p, false) or cfg.get_value("imported", p, 0) != IMPORT_VERSION:
 				paths.append(p)
 		if not paths.is_empty():
-			(func(): efs.reimport_files(paths)).call_deferred()
+			var tree := Engine.get_main_loop() as SceneTree
+			while efs.is_importing() or efs.is_scanning():
+				await tree.process_frame
+			efs.reimport_files(paths)
 	if efs.is_scanning() or efs.get_filesystem().get_subdir_count() == 0:
 		efs.filesystem_changed.connect(go, CONNECT_ONE_SHOT)
 	else:
@@ -251,15 +288,6 @@ static func _reimport_after_scan(path: String, dir: String) -> void:
 			(func(): efs.reimport_files(PackedStringArray([path]))).call_deferred()
 	, CONNECT_ONE_SHOT)
 	efs.scan()
-
-
-## append_import_external_resource (import another file during this import,
-## as glTF does for extracted textures) lives on EditorImportPlugin.
-static var _helper: EditorImportPlugin
-static func _import_helper() -> EditorImportPlugin:
-	if _helper == null:
-		_helper = EditorImportPlugin.new()
-	return _helper
 
 
 ## The material from a file option or, if empty, the project setting. A
@@ -406,11 +434,26 @@ static func _set_texture(mat: Material, atlas: Texture2D, param: String) -> bool
 	return true
 
 
-## A StaticBody3D with a collision shape under every mesh.
-static func _add_collision(root: Node, convex: bool, layer: int, mask: int) -> void:
+## A StaticBody3D with a collision shape under every mesh: its bounding
+## box (`kind` 3), the exact triangles (1) or a convex hull (2).
+static func _add_collision(root: Node, kind: int, layer: int, mask: int) -> void:
 	for node in _mesh_nodes(root):
 		var mesh: Mesh = node.mesh.get_mesh() if node.mesh is ImporterMesh else node.mesh
-		var shape: Shape3D = mesh.create_convex_shape(true, true) if convex else mesh.create_trimesh_shape()
+		var shape: Shape3D = null
+		var centre := Vector3.ZERO
+		match kind:
+			COLLISION_BOX:
+				var aabb := mesh.get_aabb()
+				if aabb.has_volume() or aabb.get_longest_axis_size() > 0.0:
+					var box := BoxShape3D.new()
+					# A flat model (a single plane) still gets some thickness.
+					box.size = aabb.size.max(Vector3.ONE * 0.01)
+					shape = box
+					centre = aabb.get_center()
+			2:
+				shape = mesh.create_convex_shape(true, true)
+			_:
+				shape = mesh.create_trimesh_shape()
 		if shape == null:
 			continue
 		var body := StaticBody3D.new()
@@ -420,6 +463,7 @@ static func _add_collision(root: Node, convex: bool, layer: int, mask: int) -> v
 		var col := CollisionShape3D.new()
 		col.name = "CollisionShape3D"
 		col.shape = shape
+		col.position = centre
 		node.add_child(body)
 		body.add_child(col)
 		body.owner = root

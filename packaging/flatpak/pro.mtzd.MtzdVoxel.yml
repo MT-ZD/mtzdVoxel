@@ -21,6 +21,8 @@ finish-args:
   - --filesystem=host
   # File managers ask the thumbnailer to write its PNG into the host's /tmp.
   - --filesystem=/tmp
+  # Edit in Aseprite starts the host's Aseprite with flatpak-spawn --host.
+  - --talk-name=org.freedesktop.Flatpak
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:

@@ -1,6 +1,6 @@
 //! Color math and color picker widgets (HSL and RGB), plus swatches storage.
 
-use egui::{Color32, CornerRadius, Id, Mesh, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use crate::document::Rgba;
 use crate::ui::{theme, widgets};
@@ -111,27 +111,6 @@ pub fn checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
             }
         }
     }
-}
-
-/// A rounded color chip. Shows a checkerboard under transparent colors.
-pub fn swatch(ui: &mut Ui, color: Rgba, size: Vec2, selected: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter().with_clip_rect(rect);
-        if color.a < 1.0 {
-            checkerboard(&p, rect, 5.0);
-        }
-        p.rect_filled(rect, CornerRadius::same(4), color.to_color32(1.0));
-        let stroke = if selected {
-            Stroke::new(2.0, theme::ACCENT)
-        } else if resp.hovered() {
-            Stroke::new(1.0, Color32::from_gray(200))
-        } else {
-            Stroke::new(1.0, Color32::from_black_alpha(60))
-        };
-        ui.painter().rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
-    }
-    resp
 }
 
 /// Horizontal slider whose track is painted with a gradient.

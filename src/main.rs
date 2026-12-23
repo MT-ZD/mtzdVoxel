@@ -2,6 +2,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod aseprite;
+mod palette_io;
+mod patch;
+mod fx;
+mod pixel;
 mod axes;
 mod camera;
 mod color;
@@ -32,6 +37,7 @@ mod ui;
 mod viewport;
 mod voxel;
 mod voxel_select;
+mod voxelize;
 
 /// The window's context, for waking it from other threads.
 struct Wake(std::sync::OnceLock<egui::Context>);
@@ -146,6 +152,17 @@ fn main() -> eframe::Result {
             }
         };
         std::process::exit(code);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--voxelize") {
+        // --voxelize IN.obj OUT.mvox [--vpm N] [--name NAME] (Godot CSG → model)
+        match voxelize::run(&args[i + 1..]) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("voxelize failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
     }
     if let Some(i) = args.iter().position(|a| a == "--thumbnail") {
         if let Err(e) = thumbnail::run(&args[i + 1..]) {

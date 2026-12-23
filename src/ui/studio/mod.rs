@@ -4,6 +4,7 @@
 //! the active object.
 
 pub mod history;
+pub mod layers;
 pub mod objects;
 pub mod properties;
 pub mod sketches;
@@ -58,10 +59,17 @@ fn group(app: &mut App, ui: &mut Ui, g: usize, rect: Rect) {
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui = &mut child;
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut tab = app.ui.tab[g];
+    // The Pixel mode's left dock: Layers and History.
+    let pixel = app.mode == crate::pixel::Mode::Pixel;
+    let tabs: &[&str] = if pixel && g == OBJECTS { &["Layers", "History"] } else { GROUPS[g] };
+    let mut tab = if pixel && g == OBJECTS { app.ui.pixel_tab } else { app.ui.tab[g] };
     let mut collapsed = app.ui.collapsed[g];
-    widgets::tab_group_header(ui, GROUPS[g], &mut tab, &mut collapsed);
-    app.ui.tab[g] = tab.min(GROUPS[g].len() - 1);
+    widgets::tab_group_header(ui, tabs, &mut tab, &mut collapsed);
+    if pixel && g == OBJECTS {
+        app.ui.pixel_tab = tab.min(1);
+    } else {
+        app.ui.tab[g] = tab.min(GROUPS[g].len() - 1);
+    }
     // Each dock shows one group at full height: nothing to collapse into.
     app.ui.collapsed[g] = false;
     ui.spacing_mut().item_spacing.y = theme::SP1;
@@ -69,6 +77,16 @@ fn group(app: &mut App, ui: &mut Ui, g: usize, rect: Rect) {
     let mut b = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     b.set_clip_rect(body.intersect(ui.clip_rect()));
     let tab = app.ui.tab[g];
+    if pixel && g == OBJECTS {
+        let t = app.ui.pixel_tab;
+        egui::ScrollArea::vertical().id_salt(("px_scroll", t)).auto_shrink([false, false]).max_height(body.height()).show(&mut b, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)).show(ui, |ui| {
+                ui.set_width(body.width() - 16.0);
+                if t == 0 { layers::show(app, ui) } else { history::show(app, ui) }
+            });
+        });
+        return;
+    }
     if g == OBJECTS && tab == 0 {
         // Objects manage their own scrolling (rows + drag reorder).
         egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 6)).show(&mut b, |ui| {

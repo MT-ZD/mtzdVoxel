@@ -21,6 +21,7 @@ impl App {
         self.sketch.con_sel = None;
         self.sketch.con_hover = None;
         self.sketch.dim_edit = None;
+        self.sketch.con_tool = None;
     }
 
     /// Replace shapes of the active sketch with edited versions, then let
@@ -94,12 +95,37 @@ impl App {
                 Some((a, ps)) if c.shapes().contains(a) && !matches!(c, Constraint::Fixed { .. }) => ps.iter().map(|k| (*a, *k)).collect(),
                 _ => HashSet::new(),
             };
-            if !constraints::solve(&mut trial_s, &trial_c, &held) {
-                trial_s = shapes.clone();
-                if !constraints::solve(&mut trial_s, &trial_c, &HashSet::new()) {
-                    conflict = true;
+            // The other shapes move whole if they can (a corner pulled onto
+            // a point brings its rectangle along), else they reshape.
+            let movers: Vec<usize> = c.shapes().into_iter().filter(|i| *i != constraints::ORIGIN && anchor.as_ref().is_none_or(|(a, _)| a != i)).collect();
+            let mut with_rigid = trial_c.clone();
+            for i in &movers {
+                with_rigid.extend(constraints::rigid(&shapes, *i));
+            }
+            // Then every shape whole (the first pick moves instead); only
+            // then reshaping.
+            let mut all_rigid = trial_c.clone();
+            for i in c.shapes().into_iter().filter(|i| *i != constraints::ORIGIN) {
+                all_rigid.extend(constraints::rigid(&shapes, i));
+            }
+            let none = HashSet::new();
+            let attempts: [(&[Constraint], &HashSet<(usize, usize)>); 4] = [(&with_rigid, &held), (&all_rigid, &none), (&trial_c, &held), (&trial_c, &none)];
+            // Dimensions and locks hold already: nothing to move.
+            let measures = matches!(c, Constraint::Fixed { .. } | Constraint::Diameter { .. } | Constraint::Distance { .. } | Constraint::DistU { .. } | Constraint::DistV { .. } | Constraint::LineDistance { .. } | Constraint::Angle { .. });
+            let mut solved = false;
+            for (cs, h) in attempts {
+                if measures && cs.len() != trial_c.len() {
                     continue;
                 }
+                trial_s = shapes.clone();
+                if constraints::solve(&mut trial_s, cs, h) {
+                    solved = true;
+                    break;
+                }
+            }
+            if !solved {
+                conflict = true;
+                continue;
             }
             let f = constraints::analyze(&trial_s, &trial_c).free;
             if f >= free {
@@ -130,6 +156,125 @@ impl App {
             self.notify(format!("Added {added}; the rest {}", if conflict { "would conflict" } else { "were already fixed" }));
         }
         true
+    }
+
+    /// A constraint key or button: with picks that fit, add it once;
+    /// otherwise start the constraint tool (pick until it fits, Esc ends).
+    pub fn constraint_command(&mut self, kind: Kind) {
+        let Some(sk) = self.active_sketch() else { return };
+        let picked = Picked { shapes: &sk.shapes, elems: &self.sketch.elems, selected: &self.sketch.selected };
+        let state = picked.state(kind);
+        if self.sketch.con_tool.is_none() && matches!(state, constraints::PickState::Ready | constraints::PickState::ReadyMore) {
+            self.add_constraint(kind);
+            return;
+        }
+        if self.sketch.con_tool == Some(kind) {
+            // Pressed again: apply what's picked, else stop.
+            if matches!(state, constraints::PickState::Ready | constraints::PickState::ReadyMore) && !self.sketch.elems.is_empty() {
+                self.add_constraint(kind);
+            } else {
+                self.end_constraint_tool();
+            }
+            return;
+        }
+        if state != constraints::PickState::Partial || self.sketch.elems.is_empty() {
+            self.sketch.elems.clear();
+        }
+        self.sketch.selected.clear();
+        self.sketch.con_sel = None;
+        self.sketch.con_tool = Some(kind);
+        if self.tool != Tool::SketchSelect {
+            self.set_tool(Tool::SketchSelect);
+            self.sketch.con_tool = Some(kind);
+        }
+    }
+
+    pub fn end_constraint_tool(&mut self) {
+        self.sketch.con_tool = None;
+        self.sketch.elems.clear();
+    }
+
+    /// The constraint tool picked `e`: add it (or take it back out), and
+    /// make the constraint as soon as the picks can't mean anything else.
+    pub fn constraint_tool_pick(&mut self, e: constraints::Elem) {
+        let Some(kind) = self.sketch.con_tool else { return };
+        if let Some(i) = self.sketch.elems.iter().position(|x| *x == e) {
+            self.sketch.elems.remove(i);
+            return;
+        }
+        self.sketch.elems.push(e);
+        let state = |app: &App| app.active_sketch().map(|sk| Picked { shapes: &sk.shapes, elems: &app.sketch.elems, selected: &[] }.state(kind)).unwrap_or(constraints::PickState::Invalid);
+        let mut st = state(self);
+        if st == constraints::PickState::Invalid {
+            // Doesn't go with the earlier picks: start over from this one.
+            self.sketch.elems = vec![e];
+            st = state(self);
+            if st == constraints::PickState::Invalid {
+                self.sketch.elems.clear();
+                self.notify(format!("{} can't use that: pick {}", kind.name(), kind.prompt()));
+                return;
+            }
+        }
+        if st == constraints::PickState::Ready {
+            self.add_constraint(kind);
+            self.sketch.con_tool = Some(kind);
+        }
+    }
+
+    /// A click on empty space with the constraint tool: apply what's
+    /// picked if it makes the constraint, else clear the picks.
+    pub fn constraint_tool_empty_click(&mut self) {
+        if !self.apply_constraint_tool() {
+            self.sketch.elems.clear();
+        }
+    }
+
+    /// Enter with the constraint tool: make the constraint from the picks.
+    pub fn apply_constraint_tool(&mut self) -> bool {
+        let Some(kind) = self.sketch.con_tool else { return false };
+        let ok = !self.sketch.elems.is_empty()
+            && self.active_sketch().is_some_and(|sk| matches!(Picked { shapes: &sk.shapes, elems: &self.sketch.elems, selected: &[] }.state(kind), constraints::PickState::Ready | constraints::PickState::ReadyMore));
+        if ok {
+            self.add_constraint(kind);
+        }
+        ok
+    }
+
+    /// Constraints inferred while drawing shape `i` (its points snapped to
+    /// other points, edges or circles). Ones that conflict or add nothing
+    /// are skipped. Part of the drawing's undo step.
+    pub fn add_inferred(&mut self, i: usize, snaps: &[(constraints::Pt, constraints::Elem)]) {
+        let new: Vec<Constraint> = snaps.iter().filter_map(|(pt, e)| infer(constraints::PointRef { shape: i, pt: *pt }, *e)).collect();
+        self.add_quietly(new);
+    }
+
+    /// Add constraints that hold already (or nearly), skipping conflicting
+    /// and redundant ones, without asking.
+    pub fn add_quietly(&mut self, new: Vec<Constraint>) {
+        let Some(sk) = self.active_sketch() else { return };
+        let id = sk.id;
+        let mut shapes = sk.shapes.clone();
+        let mut cons = sk.constraints.clone();
+        let mut free = constraints::analyze(&shapes, &cons).free;
+        for c in new {
+            let mut ts = shapes.clone();
+            let mut tc = cons.clone();
+            tc.push(c);
+            if !constraints::solve(&mut ts, &tc, &HashSet::new()) {
+                continue;
+            }
+            let f = constraints::analyze(&ts, &tc).free;
+            if f >= free {
+                continue;
+            }
+            free = f;
+            shapes = ts;
+            cons = tc;
+        }
+        if let Some(sk) = self.doc.sketch_mut(id) {
+            sk.shapes = shapes;
+            sk.constraints = cons;
+        }
     }
 
     /// Start typing a new value for dimension `i`.
@@ -229,16 +374,10 @@ impl App {
     }
 
     /// Parse a typed length: plain numbers are voxels; "m", "cm" and "mm"
-    /// convert with the document scale.
+    /// convert with the document scale. Arithmetic works, each number with
+    /// its own unit: "144/3", "1m/3", "2m + 10cm", "(40 - 8) * 2".
     pub fn parse_length(&self, text: &str) -> Option<f64> {
-        let t = text.trim().to_lowercase().replace(',', ".");
-        let vpm = self.doc.vpm as f64;
-        for (suffix, k) in [("vox", 1.0), ("mm", vpm / 1000.0), ("cm", vpm / 100.0), ("m", vpm), ("v", 1.0)] {
-            if let Some(n) = t.strip_suffix(suffix) {
-                return n.trim().parse::<f64>().ok().map(|v| v * k);
-            }
-        }
-        t.parse::<f64>().ok()
+        parse_length(text, self.doc.vpm as f64)
     }
 }
 
@@ -274,6 +413,9 @@ impl App {
     pub fn place_draft(&mut self) {
         let Some(cursor) = self.sketch.cursor.or(self.sketch.draft.as_ref().map(|d| d.start)) else { return };
         let made = self.draft_shape(cursor);
+        let (start, start_snap) = self.sketch.draft.as_ref().map(|d| (d.start, d.snap)).unwrap_or_default();
+        // The far corner / rim point snapped too (typed sizes move it).
+        let end_snap = self.sketch.snap_to.filter(|_| self.sketch.draft.as_ref().is_some_and(|d| d.fields.iter().all(|f| f.trim().is_empty())));
         self.sketch.draft = None;
         let (Some((shape, typed)), Some(id)) = (made, self.sketch.active) else {
             self.notify("Too small: move the pointer or type a size");
@@ -299,8 +441,58 @@ impl App {
             }
             Shape::Polygon { .. } => {}
         }
-        s.shapes.push(shape);
+        let made = shape.clone();
+        s.push_shape(shape, self.sketch.construction);
         s.visible = true;
+        // Snapped points become constraints.
+        let corner = |a: DVec2, b: DVec2, q: DVec2| {
+            let (lo, hi) = (a.min(b), a.max(b));
+            let (x, y) = ((q.x - hi.x).abs() < (q.x - lo.x).abs(), (q.y - hi.y).abs() < (q.y - lo.y).abs());
+            constraints::Pt::Corner(match (x, y) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            })
+        };
+        let mut snaps = Vec::new();
+        let mut extra = Vec::new();
+        match made {
+            Shape::Rect { a, b } => {
+                snaps.extend(start_snap.map(|e| (corner(a, b, start), e)));
+                snaps.extend(end_snap.map(|e| (corner(a, b, cursor), e)));
+            }
+            Shape::Circle { .. } => {
+                snaps.extend(start_snap.map(|e| (constraints::Pt::Center, e)));
+                // A rim through a point.
+                if let Some(constraints::Elem::Point(p)) = end_snap {
+                    extra.push(Constraint::PointOnCircle { p, c: i });
+                }
+            }
+            Shape::Polygon { .. } => {}
+        }
+        self.add_inferred(i, &snaps);
+        self.add_quietly(extra);
+    }
+
+    /// Selected shapes become construction (or, if all already are,
+    /// ordinary again); with nothing selected, new shapes switch.
+    pub fn toggle_construction(&mut self) {
+        let Some(id) = self.sketch.active else { return };
+        let Some(sk) = self.doc.sketch(id) else { return };
+        let sel: Vec<usize> = self.sketch.selected.iter().copied().filter(|i| *i < sk.shapes.len()).collect();
+        if sel.is_empty() {
+            self.sketch.construction = !self.sketch.construction;
+            self.notify(if self.sketch.construction { "New shapes are construction (K again: ordinary)" } else { "New shapes are ordinary" });
+            return;
+        }
+        let on = !sel.iter().all(|i| sk.is_construction(*i));
+        self.checkpoint(if on { "Construction" } else { "Not Construction" });
+        if let Some(sk) = self.doc.sketch_mut(id) {
+            for i in sel {
+                sk.set_construction(i, on);
+            }
+        }
     }
 
     /// Keys while a draft is open: typing sizes, Tab, Enter, Esc. Every
@@ -329,28 +521,101 @@ impl App {
     pub fn draft_text(&mut self, text: &str) {
         let Some(d) = &mut self.sketch.draft else { return };
         for ch in text.chars() {
-            if ch.is_ascii_digit() || matches!(ch, '.' | ',' | '-' | 'm' | 'c' | 'v' | 'o' | 'x' | ' ') {
+            if ch.is_ascii_digit() || matches!(ch, '.' | ',' | '-' | '+' | '*' | '/' | '(' | ')' | 'm' | 'c' | 'v' | 'o' | 'x' | ' ') {
                 d.fields[d.field].push(ch);
             }
         }
     }
 }
 
-fn kind_hint(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Lock => "Lock: pick one or more points first",
-        Kind::Coincident => "Coincident: pick two points (Shift-click handles)",
-        Kind::Concentric => "Concentric: select two circles or rectangles",
-        Kind::Align => "Align: pick two points, a polygon edge, or two shapes",
-        Kind::Dimension => "Dimension: pick an edge or two points, or select a circle or rectangle",
-        Kind::Equal => "Equal: pick two edges, or select two circles",
-        Kind::Parallel | Kind::Perpendicular => "Pick two edges (one may be a rectangle side)",
-        Kind::Midpoint => "Midpoint: pick a point and an edge",
+/// A length in voxels from `text` (see [`App::parse_length`]); `vpm`
+/// voxels per metre.
+pub fn parse_length(text: &str, vpm: f64) -> Option<f64> {
+    let t = text.trim().to_lowercase().replace(',', ".").replace('×', "*").replace('÷', "/");
+    // Each number with its unit becomes "(number * voxels per unit)".
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i].is_ascii_digit() || (c[i] == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+            let st = i;
+            while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+                i += 1;
+            }
+            let num: f64 = c[st..i].iter().collect::<String>().parse().ok()?;
+            let mut j = i;
+            while j < c.len() && c[j] == ' ' {
+                j += 1;
+            }
+            let us = j;
+            while j < c.len() && c[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let unit: String = c[us..j].iter().collect();
+            let k = match unit.as_str() {
+                "" => 1.0,
+                "vox" | "v" => 1.0,
+                "mm" => vpm / 1000.0,
+                "cm" => vpm / 100.0,
+                "m" => vpm,
+                _ => return None,
+            };
+            if !unit.is_empty() {
+                i = j;
+            }
+            out.push_str(&format!("({num}*{k})"));
+        } else if c[i].is_ascii_alphabetic() {
+            // A unit with no number before it.
+            return None;
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
     }
+    crate::ui::widgets::eval_expr(&out).filter(|v| v.is_finite())
+}
+
+/// The constraint a snap implies: the point on what it snapped to.
+pub fn infer(p: constraints::PointRef, e: constraints::Elem) -> Option<Constraint> {
+    use constraints::Elem;
+    match e {
+        Elem::Point(q) if q.shape != p.shape => Some(Constraint::Coincident { a: q, b: p }),
+        Elem::Edge(l) if l.shape != p.shape => Some(Constraint::PointOnLine { p, e: l }),
+        Elem::Curve(c) if c != p.shape => Some(Constraint::PointOnCircle { p, c }),
+        _ => None,
+    }
+}
+
+fn kind_hint(kind: Kind) -> String {
+    format!("{}: pick {}", kind.name(), kind.prompt())
 }
 
 /// A number without trailing zeros (up to 3 decimals).
 pub fn fmt_num(v: f64) -> String {
     let s = format!("{v:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::parse_length;
+
+    #[test]
+    fn lengths_with_units_and_arithmetic() {
+        let p = |t: &str| parse_length(t, 16.0);
+        assert_eq!(p("12"), Some(12.0));
+        assert_eq!(p("1m"), Some(16.0));
+        assert_eq!(p("50 cm"), Some(8.0));
+        assert_eq!(p("1,5m"), Some(24.0));
+        assert_eq!(p("144/3"), Some(48.0));
+        assert_eq!(p("1m/4"), Some(4.0));
+        assert_eq!(p("2m + 50cm"), Some(40.0));
+        assert_eq!(p("(40 - 8) * 2"), Some(64.0));
+        assert_eq!(p("3 × 4vox"), Some(12.0));
+        assert_eq!(p("-2"), Some(-2.0));
+        assert_eq!(p("1km"), None);
+        assert_eq!(p("m"), None);
+        assert_eq!(p("4/0"), None);
+        assert_eq!(p("2+"), None);
+    }
 }

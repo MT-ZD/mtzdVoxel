@@ -11,7 +11,7 @@ use crate::commands::Cmd;
 impl App {
     /// Open the context menu at a screen position.
     pub fn open_context_menu(&mut self, pos: egui::Pos2, from_layers: bool) {
-        self.ui.ctx_menu = Some(CtxMenu { pos, objects: from_layers, opened_frame: true });
+        self.ui.ctx_menu = Some(CtxMenu { pos, objects: from_layers, opened_frame: true, pick: None });
     }
 }
 
@@ -41,10 +41,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 }
 
 fn contents(app: &mut App, ui: &mut Ui) {
+    if app.mode == crate::pixel::Mode::Pixel {
+        pixel_items(app, ui);
+        return;
+    }
     let objects = app.ui.ctx_menu.as_ref().map(|m| m.objects).unwrap_or(false);
     if !objects {
+        aseprite_items(app, ui);
         if app.sketch.active.is_some() {
-            cmd_items(ui, app, &[Cmd::ApplyExtrude, Cmd::FinishSketch, Cmd::DeleteSketch]);
+            cmd_items(ui, app, &[Cmd::ToggleConstruction, Cmd::ApplyExtrude, Cmd::FinishSketch, Cmd::DeleteSketch]);
             ui.separator();
         }
         cmd_items(ui, app, &[Cmd::FrameSelection, Cmd::FrameAll]);
@@ -70,4 +75,71 @@ fn contents(app: &mut App, ui: &mut Ui) {
     });
     ui.separator();
     cmd_items(ui, app, &[Cmd::ToggleHidden, Cmd::ToggleLocked, Cmd::Rename]);
+}
+
+/// Pixel mode: the selection and clipboard.
+fn pixel_items(app: &mut App, ui: &mut Ui) {
+    use crate::commands::PixelCmd as P;
+    let px = |c: &[P]| c.iter().map(|c| Cmd::Pixel(*c)).collect::<Vec<_>>();
+    if app.pixel.floating.is_some() {
+        cmd_items(ui, app, &px(&[P::Apply, P::Cancel]));
+        ui.separator();
+    }
+    cmd_items(ui, app, &px(&[P::Cut, P::Copy, P::Paste, P::Clear]));
+    ui.separator();
+    super::menubar::pixel_transform_items(ui, app);
+    ui.separator();
+    super::menubar::pixel_colour_items(ui, app);
+    ui.separator();
+    cmd_items(ui, app, &px(&[P::SelectAll, P::Deselect, P::Reselect, P::Invert]));
+}
+
+/// Edit in Aseprite for the plane or flat surface under the pointer, and
+/// the way to stop live links.
+fn aseprite_items(app: &mut App, ui: &mut Ui) {
+    let pick = app.ui.ctx_menu.as_ref().and_then(|m| m.pick).filter(|p| p.obj.is_some() && (p.hit.plane.is_some() || p.hit.normal != glam::IVec3::ZERO));
+    let mut any = false;
+    if let Some(p) = pick {
+        let r = ui.add(item(icon::CHECKERBOARD, "Edit in Pixel Mode")).on_hover_text("Paint the connected flat patch as a 2D image with layers (Shift+Tab)");
+        if r.clicked() {
+            app.enter_pixel(&p);
+            app.ui.ctx_menu = None;
+        }
+        if p.hit.plane.is_none() {
+            if let Some(dir) = crate::mesher::DIRS.iter().position(|d| *d == p.hit.normal) {
+                let label = format!("Paint Whole {} Side", crate::patch::side_name(dir));
+                let r = ui.add(item(icon::PROJECTOR_SCREEN, &label)).on_hover_text("Paint the object from this side as one 2D image: every pixel lands on the first face seen from here");
+                if r.clicked() {
+                    app.enter_projection(p.obj.unwrap(), dir);
+                    app.ui.ctx_menu = None;
+                }
+            }
+        }
+        let what = if p.hit.plane.is_some() { "Edit Plane in Aseprite" } else { "Edit Surface in Aseprite" };
+        let r = ui.add(item(icon::PAINT_BRUSH, what)).on_hover_text(
+            "Opens the connected flat patch as an image (one pixel per cell); saving in Aseprite updates the model. Transparent pixels remove planes or reset painted faces",
+        );
+        if r.clicked() {
+            app.edit_in_aseprite(&p);
+            app.ui.ctx_menu = None;
+        }
+        any = true;
+    }
+    if !app.aseprite.is_empty() {
+        let n = app.aseprite.len();
+        let label = format!("Stop Aseprite Link{}", if n > 1 { format!("s ({n})") } else { String::new() });
+        if ui.add(item(icon::LINK_BREAK, &label)).clicked() {
+            app.stop_aseprite(|_| true);
+            app.ui.ctx_menu = None;
+        }
+        any = true;
+    }
+    if any {
+        ui.separator();
+    }
+}
+
+/// A menu row styled like the command items.
+fn item(glyph: &str, label: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(format!("{glyph}   {label}")).size(super::theme::FONT_MD)).min_size(egui::vec2(0.0, 22.0))
 }

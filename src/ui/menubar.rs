@@ -5,7 +5,7 @@ use egui_phosphor::regular as icon;
 
 use super::theme::{self, TEXT_DIM};
 use crate::app::App;
-use crate::commands::Cmd;
+use crate::commands::{Cmd, PixelCmd};
 
 /// A menu entry bound to a command: icon, label, shortcut, enabled state and
 /// check mark for toggles. Runs the command when clicked.
@@ -41,6 +41,72 @@ pub fn cmd_items(ui: &mut Ui, app: &mut App, cmds: &[Cmd]) {
 
 pub fn submenu(ui: &mut Ui, glyph: &str, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.menu_button(RichText::new(format!("{glyph}   {label}")).size(theme::FONT_MD), add);
+}
+
+/// The flip / rotate / shift / transform items for the selected pixels.
+pub fn pixel_transform_items(ui: &mut Ui, app: &mut App) {
+    use PixelCmd as P;
+    let px = |c: &[P]| c.iter().map(|c| Cmd::Pixel(*c)).collect::<Vec<_>>();
+    cmd_items(ui, app, &px(&[P::FlipH, P::FlipV]));
+    submenu(ui, icon::ARROWS_CLOCKWISE, "Rotate", |ui| {
+        ui.set_min_width(250.0);
+        cmd_items(ui, app, &px(&[P::RotateCw, P::RotateCcw, P::Rotate180]));
+    });
+    submenu(ui, icon::ARROWS_OUT_CARDINAL, "Shift", |ui| {
+        ui.set_min_width(200.0);
+        ui.label(RichText::new("Rolls the pixels one step, wrapping around").size(theme::FONT_SM).color(TEXT_DIM));
+        cmd_items(ui, app, &px(&[P::ShiftLeft, P::ShiftRight, P::ShiftUp, P::ShiftDown]));
+    });
+    cmd_item(ui, app, Cmd::Pixel(P::Transform));
+}
+
+/// Pixel mode's Edit, Select and Layer menus (in place of Edit, Object
+/// and Sketch).
+/// Recolouring, as in Aseprite's Edit menu: Replace Colour, Invert,
+/// Adjustments ▸ and FX ▸ (each opens a live preview window).
+pub fn pixel_colour_items(ui: &mut Ui, app: &mut App) {
+    use crate::fx::Fx;
+    let fx = |f: &[Fx]| f.iter().map(|f| Cmd::Pixel(PixelCmd::Effect(*f))).collect::<Vec<_>>();
+    cmd_items(ui, app, &fx(&[Fx::ReplaceColour, Fx::Invert]));
+    submenu(ui, icon::SLIDERS_HORIZONTAL, "Adjustments", |ui| {
+        ui.set_min_width(250.0);
+        cmd_items(ui, app, &fx(&Fx::ALL.into_iter().filter(|f| f.is_adjustment()).collect::<Vec<_>>()));
+    });
+    submenu(ui, icon::MAGIC_WAND, "FX", |ui| {
+        ui.set_min_width(220.0);
+        cmd_items(ui, app, &fx(&[Fx::Outline, Fx::Despeckle, Fx::SnapToPalette]));
+    });
+}
+
+fn pixel_menus(ui: &mut Ui, app: &mut App) {
+    use PixelCmd as P;
+    let px = |c: &[P]| c.iter().map(|c| Cmd::Pixel(*c)).collect::<Vec<_>>();
+    ui.menu_button("Edit", |ui| {
+        ui.set_min_width(260.0);
+        cmd_items(ui, app, &[Cmd::Undo, Cmd::Redo]);
+        ui.separator();
+        cmd_items(ui, app, &px(&[P::Cut, P::Copy, P::Paste, P::Clear]));
+        ui.separator();
+        pixel_transform_items(ui, app);
+        ui.separator();
+        pixel_colour_items(ui, app);
+        ui.separator();
+        cmd_items(ui, app, &[Cmd::SwapColors]);
+        ui.separator();
+        cmd_item(ui, app, Cmd::Preferences);
+    });
+    ui.menu_button("Select", |ui| {
+        ui.set_min_width(250.0);
+        cmd_items(ui, app, &px(&[P::SelectAll, P::Deselect, P::Reselect, P::Invert]));
+        ui.separator();
+        cmd_items(ui, app, &px(&[P::Apply, P::Cancel]));
+    });
+    ui.menu_button("Layer", |ui| {
+        ui.set_min_width(250.0);
+        cmd_items(ui, app, &px(&[P::NewLayer, P::DuplicateLayer, P::DeleteLayer]));
+        ui.separator();
+        cmd_items(ui, app, &px(&[P::MergeDown, P::Flatten]));
+    });
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -86,36 +152,46 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.separator();
                     cmd_items(ui, app, &[Cmd::CloseTab, Cmd::Quit]);
                 });
-                ui.menu_button("Edit", |ui| {
-                    ui.set_min_width(250.0);
-                    cmd_items(ui, app, &[Cmd::Undo, Cmd::Redo]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::SwapColors, Cmd::BrushBigger, Cmd::BrushSmaller, Cmd::MirrorX, Cmd::MirrorZ]);
-                    ui.separator();
-                    cmd_item(ui, app, Cmd::Preferences);
-                });
-                ui.menu_button("Object", |ui| {
-                    ui.set_min_width(260.0);
-                    cmd_items(ui, app, &[Cmd::NewObject, Cmd::Duplicate, Cmd::MergeObjects, Cmd::Delete]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::RotateX, Cmd::RotateY, Cmd::RotateZ]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::FlipX, Cmd::FlipY, Cmd::FlipZ]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::DropToGround, Cmd::Hollow, Cmd::ClearObject]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::ToggleHidden, Cmd::ToggleLocked, Cmd::Rename]);
-                });
-                ui.menu_button("Sketch", |ui| {
-                    ui.set_min_width(250.0);
-                    cmd_items(ui, app, &[Cmd::NewSketch, Cmd::Tool(crate::app::Tool::SketchRect), Cmd::Tool(crate::app::Tool::SketchCircle), Cmd::Tool(crate::app::Tool::SketchPolygon)]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::Tool(crate::app::Tool::Extrude), Cmd::ApplyExtrude]);
-                    ui.separator();
-                    cmd_items(ui, app, &[Cmd::FinishSketch, Cmd::DeleteSketch]);
-                });
+                if app.mode == crate::pixel::Mode::Pixel {
+                    pixel_menus(ui, app);
+                } else {
+                    ui.menu_button("Edit", |ui| {
+                        ui.set_min_width(250.0);
+                        cmd_items(ui, app, &[Cmd::Undo, Cmd::Redo]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::SwapColors, Cmd::BrushBigger, Cmd::BrushSmaller, Cmd::MirrorX, Cmd::MirrorZ]);
+                        ui.separator();
+                        cmd_item(ui, app, Cmd::Preferences);
+                    });
+                    ui.menu_button("Object", |ui| {
+                        ui.set_min_width(260.0);
+                        cmd_items(ui, app, &[Cmd::NewObject, Cmd::Duplicate, Cmd::MergeObjects, Cmd::Delete]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::RotateX, Cmd::RotateY, Cmd::RotateZ]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::FlipX, Cmd::FlipY, Cmd::FlipZ]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::DropToGround, Cmd::Hollow, Cmd::ClearObject]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::ToggleHidden, Cmd::ToggleLocked, Cmd::Rename]);
+                    });
+                    ui.menu_button("Sketch", |ui| {
+                        ui.set_min_width(250.0);
+                        cmd_items(ui, app, &[Cmd::NewSketch, Cmd::Tool(crate::app::Tool::SketchRect), Cmd::Tool(crate::app::Tool::SketchCircle), Cmd::Tool(crate::app::Tool::SketchPolygon)]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::ToggleConstruction]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::Tool(crate::app::Tool::Extrude), Cmd::ApplyExtrude]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::FinishSketch, Cmd::DeleteSketch]);
+                    });
+                }
                 ui.menu_button("View", |ui| {
                     ui.set_min_width(250.0);
+                    if app.mode == crate::pixel::Mode::Pixel {
+                        cmd_items(ui, app, &[Cmd::Pixel(PixelCmd::Fit), Cmd::Pixel(PixelCmd::Grid), Cmd::Pixel(PixelCmd::Underlay)]);
+                        ui.separator();
+                    }
                     cmd_items(ui, app, &[Cmd::FrameAll, Cmd::FrameSelection]);
                     ui.separator();
                     for v in Cmd::VIEWS {
@@ -123,6 +199,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                     ui.separator();
                     cmd_items(ui, app, &[Cmd::ToggleOrtho, Cmd::ToggleGrid, Cmd::ToggleEdges, Cmd::ToggleXray, Cmd::ToggleReference, Cmd::ToggleStudio]);
+                    ui.separator();
+                    cmd_items(ui, app, &[Cmd::ToggleMode, Cmd::ProjectSide]);
                     ui.separator();
                     cmd_items(ui, app, &[Cmd::NextTab, Cmd::PrevTab]);
                 });

@@ -28,6 +28,34 @@ struct DocJson {
     palette: Vec<Rgba>,
     #[serde(default)]
     reference: crate::document::Reference,
+    /// Pixel mode layer stacks; their pixels are `pixel/<stack>/<layer>.png`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pixel: Vec<StackJson>,
+    /// Pixel mode tabs open when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pixel_tabs: Option<crate::document::PixelTabs>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StackJson {
+    id: u64,
+    patch: crate::patch::Patch,
+    active: usize,
+    layers: Vec<LayerJson>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerJson {
+    id: u64,
+    name: String,
+    visible: bool,
+    opacity: f32,
+}
+
+fn png(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +171,8 @@ pub fn save(doc: &Document, path: &Path, preview: Option<&[u8]>) -> Result<(), S
         // File managers sniff this (see packaging/pro.mtzd.MtzdVoxel.xml).
         z.start_file("mimetype", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).map_err(|e| e.to_string())?;
         z.write_all(b"application/x-mtzdvoxel").map_err(|e| e.to_string())?;
+        // Stacks the model no longer matches were flattened by that edit.
+        let stacks: Vec<&crate::pixel::Stack> = doc.pixel.iter().filter(|s| doc.get(s.patch.obj).is_some_and(|o| s.valid(&o.vol))).collect();
         let meta = DocJson {
             version: 1,
             vpm: doc.vpm,
@@ -151,12 +181,37 @@ pub fn save(doc: &Document, path: &Path, preview: Option<&[u8]>) -> Result<(), S
             sketches: doc.sketches.clone(),
             palette: doc.palette.clone(),
             reference: doc.reference,
+            pixel: stacks
+                .iter()
+                .map(|s| StackJson {
+                    id: s.id,
+                    patch: s.patch,
+                    active: s.active,
+                    layers: s.layers.iter().map(|l| LayerJson { id: l.id, name: l.name.clone(), visible: l.visible, opacity: l.opacity }).collect(),
+                })
+                .collect(),
+            pixel_tabs: {
+                // Only tabs whose stack is saved.
+                let saved = |id: &u64| stacks.iter().any(|s| s.id == *id);
+                let t = &doc.pixel_tabs;
+                let keep: Vec<usize> = (0..t.tabs.len()).filter(|i| saved(&t.tabs[*i])).collect();
+                let tabs: Vec<u64> = keep.iter().map(|i| t.tabs[*i]).collect();
+                let panes = if t.panes.len() == t.tabs.len() { keep.iter().map(|i| t.panes[*i]).collect() } else { Vec::new() };
+                (!tabs.is_empty()).then(|| crate::document::PixelTabs { active: t.active.filter(saved), open: t.open, tabs, panes, widths: t.widths.clone(), shown: t.shown.clone() })
+            },
         };
         z.start_file("document.json", opts).map_err(|e| e.to_string())?;
         z.write_all(&serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         for o in &doc.objects {
             z.start_file(format!("objects/{}.bin", o.id), opts).map_err(|e| e.to_string())?;
             z.write_all(&encode_volume(&o.vol)).map_err(|e| e.to_string())?;
+        }
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for s in &stacks {
+            for l in &s.layers {
+                z.start_file(format!("pixel/{}/{}.png", s.id, l.id), stored).map_err(|e| e.to_string())?;
+                z.write_all(&png(&crate::pixel::to_image(s.w(), s.h(), &l.px))?).map_err(|e| e.to_string())?;
+            }
         }
         if let Some(p) = preview {
             z.start_file("preview.png", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).map_err(|e| e.to_string())?;
@@ -183,12 +238,33 @@ pub fn load(path: &Path) -> Result<Document, String> {
         Ok(v)
     };
     let meta: DocJson = serde_json::from_slice(&read("document.json")?).map_err(|e| e.to_string())?;
-    let mut doc = Document { vpm: meta.vpm.clamp(1, 1024), objects: Vec::new(), sketches: meta.sketches, palette: meta.palette, next_id: meta.next_id, reference: meta.reference };
+    let mut doc = Document { vpm: meta.vpm.clamp(1, 1024), objects: Vec::new(), sketches: meta.sketches, palette: meta.palette, next_id: meta.next_id, reference: meta.reference, pixel: Vec::new(), pixel_tabs: meta.pixel_tabs.unwrap_or_default() };
     for o in meta.objects {
         let vol = decode_volume(&read(&format!("objects/{}.bin", o.id))?)?;
         doc.objects.push(Object { id: o.id, name: o.name, visible: o.visible, locked: o.locked, offset: IVec3::from_array(o.offset), vol });
     }
-    let max_id = doc.objects.iter().map(|o| o.id).chain(doc.sketches.iter().map(|s| s.id)).max().unwrap_or(0);
+    // Layer stacks; one that doesn't read back whole is dropped (the model
+    // has its flattened result anyway).
+    'stacks: for s in meta.pixel {
+        let (w, h) = (s.patch.size[0], s.patch.size[1]);
+        let mut layers = Vec::new();
+        for l in s.layers {
+            let Ok(bytes) = read(&format!("pixel/{}/{}.png", s.id, l.id)) else { continue 'stacks };
+            let Ok(img) = image::load_from_memory(&bytes) else { continue 'stacks };
+            let img = img.into_rgba8();
+            if img.dimensions() != (w, h) {
+                continue 'stacks;
+            }
+            let px = img.pixels().map(|p| p.0).collect();
+            layers.push(crate::pixel::Layer { id: l.id, name: l.name, visible: l.visible, opacity: l.opacity.clamp(0.0, 1.0), px: std::sync::Arc::new(px) });
+        }
+        if layers.is_empty() {
+            continue;
+        }
+        let active = s.active.min(layers.len() - 1);
+        doc.pixel.push(crate::pixel::Stack { id: s.id, patch: s.patch, layers, active });
+    }
+    let max_id = doc.objects.iter().map(|o| o.id).chain(doc.sketches.iter().map(|s| s.id)).chain(doc.pixel.iter().map(|s| s.id)).max().unwrap_or(0);
     doc.next_id = doc.next_id.max(max_id + 1);
     Ok(doc)
 }
@@ -221,7 +297,7 @@ mod tests {
         }
         o.vol.set_plane(PlaneKey { axis: 2, pos: IVec3::new(-5, 7, 33) }, rgb(5, 6, 7));
         o.vol.set_face(IVec3::new(3, 1, -3), 5, rgb(1, 2, 3));
-        doc.sketches.push(Sketch { id: 9, name: "Sketch 1".into(), plane: crate::sketch::SketchPlane::GROUND, shapes: vec![crate::sketch::Shape::Circle { c: glam::DVec2::ZERO, r: 3.0 }], visible: true, constraints: Vec::new() });
+        doc.sketches.push(Sketch { id: 9, name: "Sketch 1".into(), plane: crate::sketch::SketchPlane::GROUND, shapes: vec![crate::sketch::Shape::Circle { c: glam::DVec2::ZERO, r: 3.0 }], visible: true, constraints: Vec::new(), construction: Vec::new() });
         let path = std::env::temp_dir().join(format!("mvox-test-{}.mvox", std::process::id()));
         save(&doc, &path, None).unwrap();
         let back = load(&path).unwrap();
@@ -234,5 +310,33 @@ mod tests {
         assert_eq!(b.vol.plane_count(), 1);
         assert_eq!(b.vol.face_color(IVec3::new(3, 1, -3), 5), rgb(1, 2, 3));
         a.vol.for_each(|p, c| assert_eq!(b.vol.get(p), c));
+    }
+
+    #[test]
+    fn pixel_layers_roundtrip() {
+        let mut doc = Document::new(16);
+        let id = doc.objects[0].id;
+        for x in 0..3 {
+            doc.objects[0].vol.set(IVec3::new(x, 0, 0), rgb(50, 50, 50));
+        }
+        let patch = crate::patch::Patch::of_faces(id, &doc.objects[0].vol, IVec3::ZERO, 2, glam::Vec3::NEG_Z).unwrap();
+        let mut s = crate::pixel::Stack::from_model(99, patch, &doc.objects[0].vol);
+        s.add_layer();
+        s.layers[1].opacity = 0.5;
+        std::sync::Arc::make_mut(&mut s.layers[1].px)[1] = [255, 0, 0, 255];
+        s.apply(&mut doc.objects[0].vol);
+        doc.pixel.push(s.clone());
+        // A stale stack (the model doesn't match it) isn't saved.
+        let mut stale = s.clone();
+        stale.id = 100;
+        std::sync::Arc::make_mut(&mut stale.layers[1].px)[2] = [0, 255, 0, 255];
+        doc.pixel.push(stale);
+        let path = std::env::temp_dir().join(format!("mvox-px-{}.mvox", std::process::id()));
+        save(&doc, &path, None).unwrap();
+        let back = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.pixel.len(), 1);
+        assert_eq!(back.pixel[0], s);
+        assert!(back.next_id > 99);
     }
 }

@@ -75,17 +75,17 @@ impl Tool {
     pub fn hint(self) -> &'static str {
         match self {
             Tool::Select => "Click or drag a box to select · G moves (X / Y / Z lock) · Drag the gizmo arrows / squares · Right-drag orbits",
-            Tool::Build => "Click or drag to add voxels · Right-click erases · The stroke stays on the layer it started on · [ and ] change the size",
+            Tool::Build => "Click or drag to add voxels · Ctrl+click erases · Hold the right button to fly (W A S D) · The stroke stays on the layer it started on · [ and ] change the size",
             Tool::BuildUp => "Click a face to add a layer on the connected same-coloured faces · Drag outward for more layers, inward to dig · Right-click removes a layer",
             Tool::Erase => "Click or drag to remove voxels or planes · A stroke stays on the layer it starts on · [ and ] change the size",
-            Tool::Paint => "Click or drag to recolour voxels, single faces or planes · [ and ] change the size",
+            Tool::Paint => "Click or drag to recolour voxels, single faces or planes · Shift+click paints a straight line from the last stroke · [ and ] change the size",
             Tool::Fill => "Click to recolour the connected area of the same colour",
             Tool::Picker => "Click a voxel or plane to pick its colour (once, then back to the previous tool)",
-            Tool::Plane => "Click or drag to draw zero-thickness planes · On a face or plane they lie flat on it · Right-click erases",
-            Tool::SketchSelect => "Click a shape to select it · Drag shapes or their handles · Drag a polygon edge's middle to add a corner · Del deletes",
-            Tool::SketchRect => "Click a corner, then click the opposite one · Or type the size (Tab: next side) and press Enter · Esc cancels",
-            Tool::SketchCircle => "Click the centre, then click the edge · Or type the diameter and press Enter · Esc cancels",
-            Tool::SketchPolygon => "Click where the sketch starts and press X, Y or Z · Then click corners · Click the first corner or Enter closes",
+            Tool::Plane => "Click or drag to draw zero-thickness planes · On a face or plane they lie flat on it · Ctrl+click erases · Hold the right button to fly (W A S D)",
+            Tool::SketchSelect => "Click a point, line or circle to pick it (Shift adds), inside a shape to select it · Drag to move · O T D… constrain the picks · K construction · Del deletes",
+            Tool::SketchRect => "Click a corner, then click the opposite one · Snaps to points and lines (they stay attached; Ctrl: no snap) · Or type the size (Tab: next side), Enter · Esc cancels",
+            Tool::SketchCircle => "Click the centre, then click the edge · Snaps to points and lines (they stay attached; Ctrl: no snap) · Or type the diameter, Enter · Esc cancels",
+            Tool::SketchPolygon => "Click where the sketch starts and press X, Y or Z · Then click corners (they snap to points and lines; Ctrl: no snap) · Click the first corner or Enter closes",
             Tool::Extrude => "Drag the arrow to set the depth · Drag elsewhere to orbit · Enter applies",
             Tool::Orbit => "Drag to orbit · Shift+drag pans · Scroll zooms · The middle button orbits with any tool",
         }
@@ -115,6 +115,9 @@ pub struct Stroke {
     pub last: Option<IVec3>,
     /// Last pointer position (screen), for sampling the path.
     pub last_pos: Option<egui::Pos2>,
+    /// World point of the last stamp (the centre of its face), where a
+    /// Shift+click line continues from.
+    pub last_point: Option<Vec3>,
     pub changed: usize,
 }
 
@@ -132,6 +135,8 @@ pub enum Drag {
     None,
     Orbit,
     Pan,
+    /// Flying the camera with the right button held (look, WASD / QE).
+    Fly,
     Stroke(Stroke),
     /// Editing sketch shapes: a handle of one shape, or moving the
     /// selected shapes (`handle` None). `orig` are the shapes before.
@@ -165,12 +170,16 @@ pub struct ShapeDraft {
     pub field: usize,
     /// Screen point of the first press (a drag places on release).
     pub press_at: egui::Pos2,
+    /// What the first corner / centre snapped to (becomes a constraint).
+    pub snap: Option<crate::constraints::Elem>,
 }
 
 /// Polygon under construction.
 #[derive(Clone, Default)]
 pub struct PolyDraft {
     pub pts: Vec<DVec2>,
+    /// What each point snapped to (becomes a constraint).
+    pub snaps: Vec<Option<crate::constraints::Elem>>,
 }
 
 /// The sketch the user is working on, and the shape being drawn.
@@ -187,6 +196,8 @@ pub struct SketchState {
     pub anchor: Option<Vec3>,
     /// Selected shapes of the active sketch (indices).
     pub selected: Vec<usize>,
+    /// New shapes are drawn as construction.
+    pub construction: bool,
     /// Shape (and handle) under the pointer with Edit Shapes.
     pub hover: Option<(usize, Option<crate::sketch::Handle>)>,
     /// Tool to return to when sketch mode ends.
@@ -196,8 +207,18 @@ pub struct SketchState {
     /// Tab presses taken from egui while placing (they switch size fields
     /// instead of moving keyboard focus).
     pub draft_tabs: u32,
-    /// Picked points and edges (constraint targets).
+    /// Picked points, edges and circles (constraint targets).
     pub elems: Vec<crate::constraints::Elem>,
+    /// Point / edge / circle under the pointer (prehighlight), or what the
+    /// drawing cursor snapped to.
+    pub hover_elem: Option<crate::constraints::Elem>,
+    /// What the drawing cursor snapped to (a point, edge or circle).
+    pub snap_to: Option<crate::constraints::Elem>,
+    /// The element the last press landed on (a click picks it).
+    pub press_elem: Option<crate::constraints::Elem>,
+    /// Constraint tool: pressed with nothing fitting picked, each click
+    /// picks until the constraint can be made; stays until Esc.
+    pub con_tool: Option<crate::constraints::Kind>,
     /// Selected and hovered constraint (index in the active sketch).
     pub con_sel: Option<usize>,
     pub con_hover: Option<usize>,
@@ -261,6 +282,15 @@ pub struct App {
     pub now: f64,
     /// Frame timing for the status bar (MTZD_PERF=1).
     pub perf: Option<crate::ui::statusbar::Perf>,
+    /// Patches open in Aseprite, read back when saved there.
+    pub aseprite: Vec<crate::aseprite::Link>,
+    pub aseprite_polled: f64,
+    /// Where the last Paint stroke ended (object, world point): Shift+click
+    /// paints a straight line from there.
+    pub last_paint: Option<(u64, Vec3)>,
+    /// Model or Pixel mode, and the Pixel mode's state.
+    pub mode: crate::pixel::Mode,
+    pub pixel: crate::pixel::Session,
     pub last_title: String,
     pub ui: UiState,
     pub settings: crate::settings::Settings,
@@ -314,6 +344,11 @@ impl App {
             toast: None,
             now: 0.0,
             perf: std::env::var_os("MTZD_PERF").map(|_| Default::default()),
+            aseprite: Vec::new(),
+            aseprite_polled: 0.0,
+            last_paint: None,
+            mode: Default::default(),
+            pixel: Default::default(),
             last_title: String::new(),
             ui: UiState::default(),
             settings: Default::default(),
@@ -416,6 +451,7 @@ impl App {
     }
 
     pub fn set_tool(&mut self, t: Tool) {
+        self.ui.surface_pick = false;
         if t == self.tool {
             // Pressing the eyedropper again cancels it.
             if t == Tool::Picker {
@@ -438,6 +474,7 @@ impl App {
             self.finish_sketch();
         }
         self.sketch.poly = None;
+        self.sketch.con_tool = None;
         self.sketch.draft = None;
         if t.is_sketch() && t != Tool::SketchSelect {
             self.sketch_tool = t;
@@ -466,7 +503,7 @@ impl App {
         let id = self.doc.alloc_id();
         let n = self.doc.sketches.len() + 1;
         let name = (n..).map(|i| format!("Sketch {i}")).find(|s| !self.doc.sketches.iter().any(|k| &k.name == s)).unwrap();
-        self.doc.sketches.push(crate::sketch::Sketch { id, name, plane, shapes: Vec::new(), visible: true, constraints: Vec::new() });
+        self.doc.sketches.push(crate::sketch::Sketch { id, name, plane, shapes: Vec::new(), visible: true, constraints: Vec::new(), construction: Vec::new() });
         self.sketch.active = Some(id);
         id
     }
@@ -592,6 +629,7 @@ impl App {
 
     /// Replace the active tab's document with a fresh one.
     pub fn set_document(&mut self, doc: Document, path: Option<PathBuf>) {
+        self.leave_pixel_document();
         self.doc = doc;
         self.history = History::default();
         self.meshes = MeshCache::default();
@@ -628,6 +666,7 @@ impl App {
             Ok(doc) => {
                 self.tab_for_new();
                 self.set_document(doc, Some(path.clone()));
+                self.restore_pixel_tabs();
                 crate::recent::push(&path);
                 self.ui.welcome_open = false;
                 self.notify(format!("Opened {}", path.display()));
@@ -655,6 +694,7 @@ impl App {
             let _ = std::fs::copy(path, path.with_extension("mvox~"));
         }
         let preview = crate::preview::render(&self.doc);
+        self.store_pixel_tabs();
         match crate::io::save(&self.doc, path, preview.as_deref()) {
             Ok(()) => {
                 self.file_path = Some(path.to_path_buf());

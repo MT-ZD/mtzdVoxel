@@ -48,6 +48,8 @@ pub enum Cmd {
     FinishSketch,
     ApplyExtrude,
     DeleteSketch,
+    /// Selected sketch shapes become guides (or new shapes do).
+    ToggleConstruction,
     // View
     FrameAll,
     FrameSelection,
@@ -56,6 +58,10 @@ pub enum Cmd {
     ToggleGrid,
     ToggleEdges,
     ToggleXray,
+    /// Model ⇄ Pixel mode.
+    ToggleMode,
+    /// Paint the side of the object facing the camera as one image.
+    ProjectSide,
     ToolPie,
     Grab,
     RotateModal,
@@ -74,6 +80,55 @@ pub enum Cmd {
     CheckUpdates,
     About,
     Tool(Tool),
+    /// Pixel mode only.
+    Pixel(PixelCmd),
+}
+
+/// Pixel mode commands (their keys only work there).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum PixelCmd {
+    Cut,
+    Copy,
+    Paste,
+    Clear,
+    SelectAll,
+    Deselect,
+    Reselect,
+    Invert,
+    FlipH,
+    FlipV,
+    RotateCw,
+    RotateCcw,
+    Rotate180,
+    ShiftLeft,
+    ShiftRight,
+    ShiftUp,
+    ShiftDown,
+    Transform,
+    Apply,
+    Cancel,
+    NewLayer,
+    DuplicateLayer,
+    DeleteLayer,
+    MergeDown,
+    Flatten,
+    Fit,
+    Grid,
+    Underlay,
+    /// Colour adjustment or effect, previewed live (see ui::pixel_fx).
+    Effect(crate::fx::Fx),
+}
+
+impl PixelCmd {
+    pub const ALL: [PixelCmd; 36] = {
+        use crate::fx::Fx as F;
+        use PixelCmd::*;
+        [
+            Cut, Copy, Paste, Clear, SelectAll, Deselect, Reselect, Invert, FlipH, FlipV, RotateCw, RotateCcw, Rotate180, ShiftLeft, ShiftRight, ShiftUp, ShiftDown, Transform, Apply, Cancel, NewLayer, DuplicateLayer, DeleteLayer, MergeDown,
+            Flatten, Fit, Grid, Underlay, Effect(F::ReplaceColour), Effect(F::Invert), Effect(F::BrightnessContrast), Effect(F::HueSaturation), Effect(F::Posterize), Effect(F::Outline),
+            Effect(F::Despeckle), Effect(F::SnapToPalette),
+        ]
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +139,7 @@ pub enum Category {
     Sketch,
     View,
     Tools,
+    Pixel,
     Help,
 }
 
@@ -96,6 +152,7 @@ impl Category {
             Category::Sketch => "Sketch",
             Category::View => "View",
             Category::Tools => "Tool",
+            Category::Pixel => "Pixel Mode",
             Category::Help => "Help",
         }
     }
@@ -125,6 +182,7 @@ const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 const CMD_ALT: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
 const SHIFT: Modifiers = Modifiers::SHIFT;
 const ALT: Modifiers = Modifiers::ALT;
+const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
 
 macro_rules! ks {
     ($m:expr, $k:ident) => {
@@ -166,11 +224,12 @@ impl Cmd {
         use Cmd::*;
         let mut v = vec![
             New, Open, Save, SaveAs, Export, QuickExport, CloseTab, NextTab, PrevTab, Quit, Undo, Redo, Preferences, NewObject, Duplicate, Delete, MergeObjects, ToggleHidden, ToggleLocked, Rename, FlipX, FlipY, FlipZ, RotateX, RotateY,
-            RotateZ, DropToGround, Hollow, ClearObject, NewSketch, FinishSketch, ApplyExtrude, DeleteSketch, FrameAll, FrameSelection,
+            RotateZ, DropToGround, Hollow, ClearObject, NewSketch, FinishSketch, ApplyExtrude, DeleteSketch, ToggleConstruction, FrameAll, FrameSelection,
         ];
         v.extend(Cmd::VIEWS.map(View));
-        v.extend([Grab, RotateModal, BoxSelect, ToolPie, ToggleOrtho, ToggleGrid, ToggleEdges, ToggleXray, ToggleReference, ToggleStudio, SwapColors, BrushBigger, BrushSmaller, MirrorX, MirrorZ, Palette, Shortcuts, CheckUpdates, About]);
+        v.extend([Grab, RotateModal, BoxSelect, ToolPie, ToggleOrtho, ToggleGrid, ToggleEdges, ToggleXray, ToggleReference, ToggleStudio, ToggleMode, ProjectSide, SwapColors, BrushBigger, BrushSmaller, MirrorX, MirrorZ, Palette, Shortcuts, CheckUpdates, About]);
         v.extend(Cmd::TOOLS);
+        v.extend(PixelCmd::ALL.map(Pixel));
         v
     }
 
@@ -205,6 +264,7 @@ impl Cmd {
             FinishSketch => "close sketch, done",
             ApplyExtrude => "extrude, push, pull, boss, pocket, cut",
             DeleteSketch => "remove sketch",
+            ToggleConstruction => "construction geometry, guide, reference line, helper",
             FrameAll => "fit, show all, overview, home",
             FrameSelection => "focus, zoom to selection",
             View(_) => "camera, view, angle, orthographic",
@@ -212,6 +272,8 @@ impl Cmd {
             ToggleGrid => "floor, ground grid",
             ToggleEdges => "outlines, voxel grid, wireframe",
             ToggleXray => "xray, x-ray, see through, transparent, ghost",
+            ToggleMode => "pixel art, texture, paint faces, 2d editor, layers, mode, uv, sprite, model mode",
+            ProjectSide => "projection, project, whole side, axis, front view paint, planar, camera projection, decal, stamp",
             ToolPie => "pie menu, radial, quick tools, popup palette, wheel",
             Grab => "move, translate, grab, drag selection",
             RotateModal => "rotate, turn, spin selection",
@@ -240,6 +302,30 @@ impl Cmd {
                 crate::app::Tool::SketchPolygon => "polygon, polyline, outline, profile",
                 crate::app::Tool::Extrude => "extrude, push, pull, boss, pocket, cut",
                 crate::app::Tool::Orbit => "rotate view, turntable, navigate",
+            },
+            Pixel(p) => match p {
+                PixelCmd::Cut | PixelCmd::Copy | PixelCmd::Paste => "clipboard, pixels, selection",
+                PixelCmd::Clear => "delete pixels, erase selection",
+                PixelCmd::SelectAll | PixelCmd::Deselect | PixelCmd::Reselect | PixelCmd::Invert => "selection, marquee, inverse",
+                PixelCmd::FlipH | PixelCmd::FlipV => "mirror pixels, flip selection",
+                PixelCmd::RotateCw | PixelCmd::RotateCcw | PixelCmd::Rotate180 => "turn pixels, rotate selection",
+                PixelCmd::ShiftLeft | PixelCmd::ShiftRight | PixelCmd::ShiftUp | PixelCmd::ShiftDown => "roll, wrap, offset, tile",
+                PixelCmd::Transform => "scale, resize, rotate, free transform, handles",
+                PixelCmd::Apply | PixelCmd::Cancel => "drop, commit, floating",
+                PixelCmd::NewLayer | PixelCmd::DuplicateLayer | PixelCmd::DeleteLayer | PixelCmd::MergeDown | PixelCmd::Flatten => "layers",
+                PixelCmd::Fit => "zoom to fit, whole canvas",
+                PixelCmd::Grid => "pixel grid",
+                PixelCmd::Underlay => "voxel colours, background, under",
+                PixelCmd::Effect(f) => match f {
+                    crate::fx::Fx::ReplaceColour => "recolour, recolor, swap colour, change color, filter",
+                    crate::fx::Fx::Invert => "negative, invert colors, filter",
+                    crate::fx::Fx::BrightnessContrast => "adjustment, lighter, darker, brighten, filter",
+                    crate::fx::Fx::HueSaturation => "adjustment, hue shift, saturation, colorize, tint, filter",
+                    crate::fx::Fx::Posterize => "adjustment, reduce colours, levels, filter",
+                    crate::fx::Fx::Outline => "fx, border, stroke, outline sprite, filter",
+                    crate::fx::Fx::Despeckle => "fx, median, denoise, clean up, filter",
+                    crate::fx::Fx::SnapToPalette => "fx, quantize, nearest colour, palette, filter",
+                },
             },
             _ => "",
         }
@@ -280,7 +366,7 @@ impl Cmd {
             RotateX => m("Rotate 90° about X", icon::ARROW_ARC_RIGHT, &[ks!(ALT, R)], C::Object, Canvas),
             RotateY => m("Rotate 90° about Z (vertical)", icon::ARROW_CLOCKWISE, &[ks!(SHIFT, R)], C::Object, Canvas),
             RotateZ => m("Rotate 90° about Y", icon::ARROW_ARC_LEFT, &[ks!(CMD_SHIFT, R)], C::Object, Canvas),
-            DropToGround => m("Centre on Origin", icon::ALIGN_BOTTOM, &[ks!(SHIFT, D)], C::Object, Canvas),
+            DropToGround => m("Centre on Origin & Floor", icon::ALIGN_BOTTOM, &[ks!(SHIFT, D)], C::Object, Canvas),
             Hollow => m("Hollow Out", icon::CUBE_TRANSPARENT, &[], C::Object, Canvas),
             ClearObject => m("Clear Voxels", icon::BROOM, &[], C::Object, Canvas),
 
@@ -288,6 +374,8 @@ impl Cmd {
             FinishSketch => m("Finish Sketch", icon::CHECK, &[], C::Sketch, Canvas),
             ApplyExtrude => m("Apply Extrude", icon::ARROW_FAT_LINE_UP, &[], C::Sketch, Canvas),
             DeleteSketch => m("Delete Sketch", icon::TRASH_SIMPLE, &[], C::Sketch, Canvas),
+            // K in sketch mode (see ui::sketch_key; K is Fill elsewhere).
+            ToggleConstruction => m("Construction", icon::LINE_SEGMENTS, &[], C::Sketch, Canvas),
 
             FrameAll => m("Frame All", icon::ARROWS_OUT, &[ks!(NONE, Home)], C::View, Canvas),
             FrameSelection => m("Frame Selection", icon::FRAME_CORNERS, &[ks!(NONE, F)], C::View, Canvas),
@@ -304,6 +392,8 @@ impl Cmd {
             ToggleGrid => m("Show Grid", icon::GRID_FOUR, &[ks!(SHIFT, G)], C::View, Canvas),
             ToggleEdges => m("Show Voxel Edges", icon::GRID_NINE, &[ks!(SHIFT, W)], C::View, Canvas),
             ToggleXray => m("X-ray", icon::CUBE_TRANSPARENT, &[ks!(NONE, Z)], C::View, Canvas),
+            ToggleMode => m("Pixel Mode", icon::CHECKERBOARD, &[ks!(SHIFT, Tab)], C::View, Canvas),
+            ProjectSide => m("Paint Whole Side (Projection)", icon::PROJECTOR_SCREEN, &[], C::View, Canvas),
             BoxSelect => m("Box Select Voxels", icon::SELECTION, &[ks!(NONE, M)], C::Tools, Canvas),
             RotateModal => m("Rotate Selection", icon::ARROWS_CLOCKWISE, &[ks!(NONE, R)], C::Object, Canvas),
             Grab => m("Move Selection", icon::ARROWS_OUT_CARDINAL, &[ks!(NONE, G)], C::Object, Canvas),
@@ -322,6 +412,55 @@ impl Cmd {
             About => m("About mtzdVoxel", icon::INFO, &[], C::Help, Global),
             CheckUpdates => m("Check for Updates", icon::CLOUD_ARROW_DOWN, &[], C::Help, Global),
 
+            Pixel(p) => {
+                use PixelCmd as P;
+                let (label, glyph, keys): (&'static str, &'static str, &'static [KeyboardShortcut]) = match p {
+                    P::Cut => ("Cut", icon::SCISSORS, &[ks!(CMD, X)]),
+                    P::Copy => ("Copy", icon::COPY, &[ks!(CMD, C)]),
+                    P::Paste => ("Paste", icon::CLIPBOARD, &[ks!(CMD, V)]),
+                    P::Clear => ("Clear", icon::ERASER, &[ks!(NONE, Delete), ks!(NONE, Backspace)]),
+                    P::SelectAll => ("Select All", icon::SELECTION_ALL, &[ks!(CMD, A)]),
+                    P::Deselect => ("Deselect", icon::SELECTION_SLASH, &[ks!(CMD, D)]),
+                    P::Reselect => ("Reselect", icon::SELECTION_PLUS, &[ks!(CMD_SHIFT, D)]),
+                    P::Invert => ("Invert Selection", icon::SELECTION_INVERSE, &[ks!(CMD_SHIFT, I)]),
+                    P::FlipH => ("Flip Horizontally", icon::FLIP_HORIZONTAL, &[ks!(SHIFT, H)]),
+                    P::FlipV => ("Flip Vertically", icon::FLIP_VERTICAL, &[ks!(SHIFT, V)]),
+                    P::RotateCw => ("Rotate 90° Clockwise", icon::ARROW_CLOCKWISE, &[ks!(ALT, R)]),
+                    P::RotateCcw => ("Rotate 90° Anticlockwise", icon::ARROW_COUNTER_CLOCKWISE, &[ks!(ALT_SHIFT, R)]),
+                    P::Rotate180 => ("Rotate 180°", icon::ARROWS_CLOCKWISE, &[]),
+                    P::ShiftLeft => ("Shift Left", icon::ARROW_LEFT, &[]),
+                    P::ShiftRight => ("Shift Right", icon::ARROW_RIGHT, &[]),
+                    P::ShiftUp => ("Shift Up", icon::ARROW_UP, &[]),
+                    P::ShiftDown => ("Shift Down", icon::ARROW_DOWN, &[]),
+                    P::Transform => ("Transform", icon::BOUNDING_BOX, &[ks!(CMD, T)]),
+                    P::Apply => ("Apply Transform", icon::CHECK, &[ks!(NONE, Enter)]),
+                    P::Cancel => ("Cancel Transform", icon::X, &[ks!(NONE, Escape)]),
+                    P::NewLayer => ("New Layer", icon::PLUS_SQUARE, &[ks!(CMD_SHIFT, N)]),
+                    P::DuplicateLayer => ("Duplicate Layer", icon::COPY_SIMPLE, &[ks!(CMD, J)]),
+                    P::DeleteLayer => ("Delete Layer", icon::TRASH, &[]),
+                    P::MergeDown => ("Merge Down", icon::ARROW_LINE_DOWN, &[ks!(CMD, E)]),
+                    P::Flatten => ("Flatten Layers", icon::STACK_SIMPLE, &[]),
+                    P::Fit => ("Fit on Screen", icon::ARROWS_OUT, &[ks!(CMD, Num0)]),
+                    P::Grid => ("Pixel Grid", icon::GRID_FOUR, &[ks!(CMD, Quote)]),
+                    P::Underlay => ("Show Voxel Colours", icon::CUBE_TRANSPARENT, &[]),
+                    P::Effect(f) => {
+                        use crate::fx::Fx as F;
+                        let (label, glyph, keys): (&'static str, &'static str, &'static [KeyboardShortcut]) = match f {
+                            // Aseprite's keys.
+                            F::ReplaceColour => ("Replace Colour…", icon::SWAP, &[ks!(SHIFT, R)]),
+                            F::Invert => ("Invert Colours…", icon::CIRCLE_HALF, &[ks!(CMD, I)]),
+                            F::BrightnessContrast => ("Brightness / Contrast…", icon::SUN, &[]),
+                            F::HueSaturation => ("Hue / Saturation…", icon::DROP_HALF, &[ks!(CMD, U)]),
+                            F::Posterize => ("Posterize…", icon::STEPS, &[]),
+                            F::Outline => ("Outline…", icon::SELECTION_BACKGROUND, &[]),
+                            F::Despeckle => ("Despeckle…", icon::SPARKLE, &[]),
+                            F::SnapToPalette => ("Snap to Palette…", icon::PALETTE, &[]),
+                        };
+                        (label, glyph, keys)
+                    }
+                };
+                m(label, glyph, keys, C::Pixel, Canvas)
+            }
             Tool(t) => {
                 let keys: &'static [KeyboardShortcut] = match t {
                     crate::app::Tool::Select => &[ks!(NONE, V)],
@@ -372,9 +511,10 @@ impl Cmd {
             Duplicate | Delete | ToggleHidden | ToggleLocked | Rename => has_obj,
             MergeObjects => app.selected.len() > 1,
             FlipX | FlipY | FlipZ | RotateX | RotateY | RotateZ | DropToGround | Hollow | ClearObject => editable && has_voxels,
-            FinishSketch | DeleteSketch => sketch.is_some(),
-            ApplyExtrude => sketch.is_some_and(|s| !s.shapes.is_empty()),
+            FinishSketch | DeleteSketch | ToggleConstruction => sketch.is_some(),
+            ApplyExtrude => sketch.is_some_and(|s| s.has_profile()),
             CheckUpdates => crate::update::supported(),
+            Pixel(p) => crate::ui::pixel_canvas::cmd_enabled(app, p),
             _ => true,
         }
     }
@@ -382,14 +522,22 @@ impl Cmd {
     pub fn checked(self, app: &App) -> Option<bool> {
         match self {
             Cmd::ToggleStudio => Some(app.ui.show_studio),
+            Cmd::ToggleConstruction => {
+                let sk = app.sketch.active.and_then(|id| app.doc.sketch(id))?;
+                let sel: Vec<usize> = app.sketch.selected.iter().copied().filter(|i| *i < sk.shapes.len()).collect();
+                Some(if sel.is_empty() { app.sketch.construction } else { sel.iter().all(|i| sk.is_construction(*i)) })
+            }
             Cmd::ToggleOrtho => Some(app.camera.ortho),
             Cmd::ToggleGrid => Some(app.ui.show_grid),
             Cmd::ToggleEdges => Some(app.ui.show_edges),
             Cmd::ToggleXray => Some(app.ui.xray),
+            Cmd::ToggleMode => Some(app.mode == crate::pixel::Mode::Pixel),
             Cmd::ToggleReference => Some(app.doc.reference.visible),
             Cmd::MirrorX => Some(app.brush.mirror[0]),
             Cmd::MirrorZ => Some(app.brush.mirror[2]),
             Cmd::Tool(t) => Some(app.tool == t),
+            Cmd::Pixel(PixelCmd::Grid) => Some(app.settings.pixel_grid),
+            Cmd::Pixel(PixelCmd::Underlay) => Some(app.settings.pixel_underlay),
             _ => None,
         }
     }
@@ -462,6 +610,7 @@ impl Cmd {
                 app.notify("Click a face or the ground to place the sketch");
             }
             FinishSketch => app.finish_sketch(),
+            ToggleConstruction => app.toggle_construction(),
             ApplyExtrude => app.apply_extrude(),
             DeleteSketch => {
                 if let Some(id) = app.sketch.active {
@@ -477,6 +626,18 @@ impl Cmd {
             ToggleGrid => app.ui.show_grid = !app.ui.show_grid,
             ToggleEdges => app.ui.show_edges = !app.ui.show_edges,
             ToggleXray => app.ui.xray = !app.ui.xray,
+            ToggleMode => app.toggle_mode(),
+            ProjectSide => {
+                // The selected object, else the one under the pointer, else the only one.
+                let id = app.active_id().or(app.hover.and_then(|p| p.obj)).or_else(|| (app.doc.objects.len() == 1).then(|| app.doc.objects[0].id));
+                match id {
+                    Some(id) => {
+                        let dir = app.facing_side();
+                        app.enter_projection(id, dir);
+                    }
+                    None => app.notify("Select an object to paint its side"),
+                }
+            }
             Grab => app.grab_key(ctx, false),
             RotateModal => app.rotate_key(ctx),
             ToolPie => {
@@ -517,6 +678,7 @@ impl Cmd {
                 app.select_voxels = true;
             }
             Tool(t) => app.set_tool(t),
+            Pixel(p) => crate::ui::pixel_canvas::run(app, p),
         }
         let _ = ctx;
     }
@@ -573,7 +735,19 @@ fn mods_match(want: Modifiers, got: Modifiers, key: Key) -> bool {
 }
 
 pub fn lookup(p: &Press) -> Option<Cmd> {
-    for c in Cmd::all() {
+    find(p, Cmd::all().into_iter().filter(|c| !matches!(c, Cmd::Pixel(_))))
+}
+
+/// The Pixel mode command bound to `p`.
+pub fn lookup_pixel(p: &Press) -> Option<PixelCmd> {
+    match find(p, PixelCmd::ALL.map(Cmd::Pixel).into_iter()) {
+        Some(Cmd::Pixel(c)) => Some(c),
+        _ => None,
+    }
+}
+
+fn find(p: &Press, cmds: impl Iterator<Item = Cmd>) -> Option<Cmd> {
+    for c in cmds {
         for k in c.meta().keys {
             let key_ok = k.logical_key == p.key || Some(k.logical_key) == p.physical;
             if key_ok && mods_match(k.modifiers, p.mods, k.logical_key) {
@@ -641,13 +815,40 @@ mod tests {
     #[test]
     fn shortcuts_are_unique() {
         let mut seen: Vec<(String, Cmd)> = Vec::new();
-        for c in Cmd::all() {
+        for c in Cmd::all().into_iter().filter(|c| !matches!(c, Cmd::Pixel(_))) {
             for k in c.meta().keys {
                 let s = format_shortcut(k);
                 if let Some((_, o)) = seen.iter().find(|(x, _)| *x == s) {
                     panic!("{s} bound to both {o:?} and {c:?}");
                 }
                 seen.push((s, c));
+            }
+        }
+    }
+
+    /// Pixel mode keys are unique among themselves, and only override the
+    /// commands that still work there on purpose.
+    #[test]
+    fn pixel_shortcuts_are_unique() {
+        let mut seen: Vec<(String, PixelCmd)> = Vec::new();
+        for c in PixelCmd::ALL {
+            for k in Cmd::Pixel(c).meta().keys {
+                let s = format_shortcut(k);
+                if let Some((_, o)) = seen.iter().find(|(x, _)| *x == s) {
+                    panic!("{s} bound to both {o:?} and {c:?}");
+                }
+                seen.push((s, c));
+            }
+        }
+        // In Pixel mode the other commands reached are those with Ctrl / Cmd
+        // and a few plain keys (see ui::handle_keys).
+        let overridden = [Cmd::NewObject, Cmd::QuickExport, Cmd::Duplicate, Cmd::RotateZ];
+        for c in Cmd::all().into_iter().filter(|c| !matches!(c, Cmd::Pixel(_)) && !overridden.contains(c)) {
+            for k in c.meta().keys.iter().filter(|k| k.modifiers.command || matches!(c, Cmd::SwapColors | Cmd::Palette | Cmd::ToggleMode | Cmd::ToggleStudio)) {
+                let s = format_shortcut(k);
+                if let Some((_, o)) = seen.iter().find(|(x, _)| *x == s) {
+                    panic!("{s} bound to both {o:?} (Pixel mode) and {c:?}");
+                }
             }
         }
     }

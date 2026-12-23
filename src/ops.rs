@@ -105,13 +105,20 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        self.checkpoint("Centre on Origin");
+        // Several objects move together (they keep their arrangement).
+        let Some((lo, hi)) = ids.iter().filter_map(|id| self.doc.get(*id)?.world_bounds()).reduce(|(a, b), (c, d)| (a.min(c), b.max(d))) else { return };
+        // Centred across the floor (rounding down for odd sizes), bottom
+        // on it.
+        let shift = -IVec3::new((lo.x + hi.x).div_euclid(2), lo.y, (lo.z + hi.z).div_euclid(2));
+        if shift == IVec3::ZERO {
+            self.notify("Already centred on the origin, on the floor");
+            return;
+        }
+        self.checkpoint("Centre on Floor");
         for id in ids {
-            let Some(o) = self.doc.get_mut(id) else { continue };
-            let Some((lo, hi)) = o.vol.bounds() else { continue };
-            // Centre in X/Z (rounding down for odd sizes), bottom at y = 0.
-            let centre = IVec3::new((lo.x + hi.x).div_euclid(2), lo.y, (lo.z + hi.z).div_euclid(2));
-            o.offset = -centre;
+            if let Some(o) = self.doc.get_mut(id) {
+                o.offset += shift;
+            }
         }
     }
 

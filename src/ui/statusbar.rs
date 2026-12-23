@@ -15,6 +15,17 @@ fn modifier_hints(t: Tool) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+fn pixel_hints(t: crate::pixel::Tool) -> &'static [(&'static str, &'static str)] {
+    use crate::pixel::Tool;
+    match t {
+        Tool::Pencil | Tool::Eraser => &[("Shift", "line from the last point"), ("Alt", "pick colour")],
+        Tool::Line => &[("Shift", "45° steps"), ("Alt", "pick colour")],
+        Tool::Rect | Tool::Ellipse => &[("Shift", "square / circle"), ("Alt", "pick colour")],
+        Tool::Fill => &[("Alt", "pick colour")],
+        _ => &[],
+    }
+}
+
 fn key_chip(ui: &mut Ui, key: &str, text: &str, held: bool) {
     let font = egui::FontId::proportional(10.5);
     let g = ui.painter().layout_no_wrap(key.to_string(), font.clone(), Color32::WHITE);
@@ -69,6 +80,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.label(RichText::new(p.text()).size(theme::FONT_SM).color(ACCENT))
                     .on_hover_text("Time between frames and the app's CPU time per frame, over the last 60 frames (MTZD_PERF)");
             }
+            if !app.aseprite.is_empty() {
+                let n = app.aseprite.len();
+                let text = format!("{} Aseprite live{}", egui_phosphor::regular::LINK, if n > 1 { format!(" ×{n}") } else { String::new() });
+                let r = ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_SM).color(ACCENT)).sense(egui::Sense::click()));
+                if r.on_hover_text("Saving in Aseprite updates the model. Click to stop").clicked() {
+                    app.stop_aseprite(|_| true);
+                }
+            }
             ui.label(mono(format!("{} vox/m · {} voxels", app.doc.vpm, app.doc.voxel_count())));
             let (mesh, export) = app.tri_counts();
             let fmt = |n: usize| {
@@ -110,9 +129,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let ui = &mut left;
             ui.spacing_mut().item_spacing.x = 4.0;
             let m = ui.input(|i| i.modifiers);
-            let hints = modifier_hints(app.tool);
+            let pixel = app.mode == crate::pixel::Mode::Pixel;
+            if app.ui.surface_pick && !pixel {
+                ui.label(RichText::new(egui_phosphor::regular::CHECKERBOARD).size(13.0).color(ACCENT));
+                ui.label(RichText::new("Click a flat surface or plane to open it in the Pixel mode · Right-click or Esc cancels").size(theme::FONT_SM).color(TEXT_DIM));
+                return;
+            }
+            let hints = if pixel { pixel_hints(app.pixel.tool) } else { modifier_hints(app.tool) };
             let any_held = hints.iter().any(|(k, _)| held(k, m));
-            if !any_held {
+            if pixel && !any_held {
+                let t = app.pixel.tool;
+                ui.label(RichText::new(t.icon()).size(13.0).color(TEXT_DIM));
+                ui.add(egui::Label::new(RichText::new(t.hint()).size(theme::FONT_SM).color(TEXT_DIM)).wrap_mode(egui::TextWrapMode::Extend));
+                ui.add_space(10.0);
+            } else if !any_held {
                 ui.label(RichText::new(app.tool.icon()).size(13.0).color(TEXT_DIM));
                 let hint = app.tool.hint().split(" · ").take(3).collect::<Vec<_>>().join(" · ");
                 ui.add(egui::Label::new(RichText::new(hint).size(theme::FONT_SM).color(TEXT_DIM)).wrap_mode(egui::TextWrapMode::Extend));

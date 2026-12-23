@@ -7,8 +7,11 @@ pub mod dialogs;
 pub mod export;
 pub mod menubar;
 pub mod palette;
+pub mod pixel_canvas;
+pub mod pixel_fx;
 pub mod pie;
 pub mod statusbar;
+pub mod swatches;
 pub mod studio;
 pub mod theme;
 pub mod toolbar;
@@ -37,6 +40,8 @@ pub struct CtxMenu {
     pub objects: bool,
     /// Ignore outside clicks (set while the opening button is still held).
     pub opened_frame: bool,
+    /// What was under the pointer when it opened (viewport only).
+    pub pick: Option<crate::viewport::Pick>,
 }
 
 /// New Document dialog.
@@ -55,6 +60,19 @@ impl Default for NewDocState {
 pub struct UiState {
     /// Active tab per studio group.
     pub tab: [usize; 2],
+    /// Active tab of the left dock in the Pixel mode (Layers, History).
+    pub pixel_tab: usize,
+    /// Selected palette entries (anchor, end), and the swatch being dragged.
+    pub pal_sel: Option<(usize, usize)>,
+    pub pal_drag: Option<usize>,
+    /// Waiting for a click on a surface to open it in the Pixel mode.
+    pub surface_pick: bool,
+    /// Colours used in the document, keyed by the objects' revisions.
+    pub doc_colours: Option<(u64, std::sync::Arc<Vec<crate::document::Rgba>>)>,
+    /// A text field has keyboard focus (Tab belongs to it then).
+    pub text_focus: bool,
+    /// Tab presses taken from egui (with their modifiers), handled as shortcuts.
+    pub tabs: Vec<egui::Modifiers>,
     pub collapsed: [bool; 2],
     pub show_studio: bool,
     pub show_grid: bool,
@@ -95,6 +113,13 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             tab: [0, 0],
+            pixel_tab: 0,
+            pal_sel: None,
+            pal_drag: None,
+            surface_pick: false,
+            doc_colours: None,
+            text_focus: false,
+            tabs: Vec::new(),
             collapsed: [false; 2],
             show_studio: true,
             show_grid: true,
@@ -138,6 +163,34 @@ impl App {
     /// to some widget (which would also swallow the typing that follows).
     pub fn filter_raw_input(&mut self, raw: &mut egui::RawInput) {
         if self.sketch.draft.is_none() || !self.tool.is_sketch() {
+            // Tab / Shift+Tab are shortcuts (panels, mode): egui only gets
+            // them in a text field, otherwise it would move focus to a
+            // button, which then keeps the keys from the canvas.
+            if !self.ui.text_focus {
+                // Pixel mode: Ctrl+C / X / V copy pixels. egui-winit turns
+                // them into clipboard events (Paste only with text on the
+                // clipboard), so they come back as key presses here.
+                if self.mode == crate::pixel::Mode::Pixel {
+                    let key = |key: Key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+                    for e in raw.events.iter_mut() {
+                        match e {
+                            Event::Copy => *e = key(Key::C),
+                            Event::Cut => *e = key(Key::X),
+                            Event::Paste(_) => *e = key(Key::V),
+                            _ => {}
+                        }
+                    }
+                }
+                let plain = |m: &egui::Modifiers| !m.command && !m.ctrl && !m.alt;
+                for e in &raw.events {
+                    if let Event::Key { key: Key::Tab, pressed: true, modifiers, .. } = e {
+                        if plain(modifiers) {
+                            self.ui.tabs.push(*modifiers);
+                        }
+                    }
+                }
+                raw.events.retain(|e| !matches!(e, Event::Key { key: Key::Tab, modifiers, .. } if plain(modifiers)));
+            }
             return;
         }
         let presses = raw.events.iter().filter(|e| matches!(e, Event::Key { key: Key::Tab, pressed: true, .. })).count();
@@ -177,6 +230,7 @@ impl App {
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
+        self.ui.text_focus = ctx.memory(|m| m.focused()).is_some_and(|id| egui::text_edit::TextEditState::load(&ctx, id).is_some());
         #[cfg(unix)]
         for files in crate::platform::single::take_requests() {
             for f in files {
@@ -189,6 +243,7 @@ impl App {
         self.handle_platform_events(&ctx);
         self.handle_winit_drops(&ctx);
         self.handle_keys(&ctx);
+        self.poll_aseprite(&ctx);
 
         menubar::show(self, ui);
         toolbar::show(self, ui);
@@ -202,7 +257,11 @@ impl App {
             let full = ui.available_rect_before_wrap();
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(full));
             cui.set_clip_rect(full);
-            crate::viewport::show(self, &mut cui);
+            if self.mode == crate::pixel::Mode::Pixel {
+                pixel_canvas::show(self, &mut cui);
+            } else {
+                crate::viewport::show(self, &mut cui);
+            }
             if let Some(p) = self.ui.drop_hover {
                 let painter = ui.painter_at(full);
                 painter.rect_stroke(full.shrink(3.0), 6.0, egui::Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
@@ -228,6 +287,55 @@ impl App {
         }
     }
 
+    /// Model ⇄ Pixel: into the Pixel mode on the surface under the
+    /// pointer, or the last patch edited if it still exists.
+    pub fn toggle_mode(&mut self) {
+        if self.mode == crate::pixel::Mode::Pixel {
+            self.exit_pixel();
+            return;
+        }
+        if let Some(p) = self.hover.filter(|p| p.obj.is_some()) {
+            self.enter_pixel(&p);
+            return;
+        }
+        self.show_pixel_mode();
+    }
+
+    /// The Pixel mode as it was (its open tabs), or pick a surface first.
+    pub fn show_pixel_mode(&mut self) {
+        let open = self.pixel.stack.filter(|id| self.doc.pixel.iter().any(|s| s.id == *id)).or_else(|| self.pixel.tabs.last().map(|t| t.stack));
+        match open {
+            Some(id) => self.open_pixel_stack(id),
+            None => self.start_surface_pick(),
+        }
+    }
+
+    /// Go to the model and wait for a click on the surface to paint.
+    pub fn start_surface_pick(&mut self) {
+        if self.mode == crate::pixel::Mode::Pixel {
+            self.exit_pixel();
+        }
+        if self.tool.is_sketch() || self.tool == Tool::Extrude {
+            self.set_tool(Tool::Paint);
+        }
+        self.ui.surface_pick = true;
+    }
+
+    /// Shift+[ / Shift+] step the primary colour through the palette.
+    fn palette_key(&mut self, p: &Press) -> bool {
+        if !p.mods.shift || p.mods.command || p.mods.alt {
+            return false;
+        }
+        // Shift turns [ ] into { } on most layouts: the physical key tells.
+        let k = p.physical.unwrap_or(p.key);
+        match (k, p.key) {
+            (Key::OpenBracket, _) | (_, Key::OpenCurlyBracket) => self.step_palette(-1),
+            (Key::CloseBracket, _) | (_, Key::CloseCurlyBracket) => self.step_palette(1),
+            _ => return false,
+        }
+        true
+    }
+
     /// Which scopes are blocked right now.
     fn scope_allowed(&self, ctx: &egui::Context, scope: Scope) -> bool {
         let field = ctx.egui_wants_keyboard_input();
@@ -243,7 +351,15 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Flying (or about to, right button held): W A S D Q E steer, not shortcuts.
+        if matches!(self.drag, Drag::Fly) || (self.mode == crate::pixel::Mode::Model && self.settings.right_drag_fly && ctx.input(|i| i.pointer.secondary_down()) && !self.ui.surface_pick && self.ui.ctx_menu.is_none()) {
+            self.ui.tabs.clear();
+            return;
+        }
         let mut presses = Vec::new();
+        for mods in std::mem::take(&mut self.ui.tabs) {
+            presses.push(Press { key: Key::Tab, physical: Some(Key::Tab), mods });
+        }
         ctx.input(|i| {
             for e in &i.events {
                 if let Event::Key { key, physical_key, pressed: true, modifiers, .. } = e {
@@ -271,7 +387,34 @@ impl App {
             }
             return;
         }
+        // Pixel mode: its own keys; of the commands only those with
+        // Ctrl / Cmd (undo, save…) and the colour swap.
+        if self.mode == crate::pixel::Mode::Pixel {
+            for p in presses {
+                if self.palette_key(&p) && self.scope_allowed(ctx, Scope::Canvas) {
+                    continue;
+                }
+                if !self.scope_allowed(ctx, Scope::Canvas) {
+                    if let Some(cmd) = commands::lookup(&p).filter(|c| self.scope_allowed(ctx, c.meta().scope)) {
+                        self.run_cmd(cmd, ctx);
+                    }
+                    continue;
+                }
+                if pixel_canvas::dispatch(self, p) {
+                    continue;
+                }
+                if let Some(cmd) = commands::lookup(&p) {
+                    if (p.mods.command || matches!(cmd, Cmd::SwapColors | Cmd::Palette | Cmd::ToggleMode | Cmd::ToggleStudio)) && !matches!(cmd, Cmd::Tool(_)) {
+                        self.run_cmd(cmd, ctx);
+                    }
+                }
+            }
+            return;
+        }
         for p in presses {
+            if self.palette_key(&p) && self.scope_allowed(ctx, Scope::Canvas) && matches!(self.drag, Drag::None) {
+                continue;
+            }
             // While turning with R: axis, typed degrees, Enter, Esc.
             if matches!(&self.drag, Drag::Rotate(r) if r.modal) && !p.mods.command {
                 let pointer = ctx.input(|i| i.pointer.hover_pos());
@@ -314,8 +457,10 @@ impl App {
     /// Keys while in sketch mode. Returns whether the key was used.
     ///
     /// V edit shapes · R rectangle · C circle · P / N polygon · E extrude ·
-    /// X / Y / Z sketch plane · D A O L = M constraints · F look at the
-    /// sketch · Del delete shapes or the selected constraint ·
+    /// X / Y / Z sketch plane · D A O L = M T S constraints (with nothing
+    /// fitting picked: the constraint tool, pick until it applies, Esc
+    /// ends) · K construction ·
+    /// F look at the sketch · Del delete shapes or the selected constraint ·
     /// Ctrl+A select all · Ctrl+D duplicate · arrows move shapes · Esc back out.
     fn sketch_key(&mut self, p: Press) -> bool {
         let m = p.mods;
@@ -342,8 +487,12 @@ impl App {
             Key::R => tool(self, Tool::SketchRect),
             Key::C => tool(self, Tool::SketchCircle),
             Key::P | Key::N => tool(self, Tool::SketchPolygon),
+            Key::K => {
+                self.toggle_construction();
+                true
+            }
             Key::E => {
-                if self.sketch.active.and_then(|id| self.doc.sketch(id)).is_some_and(|s| !s.shapes.is_empty()) {
+                if self.sketch.active.and_then(|id| self.doc.sketch(id)).is_some_and(|s| s.has_profile()) {
                     self.set_tool(Tool::Extrude);
                 } else {
                     self.notify("Draw a shape first, then E extrudes it");
@@ -357,7 +506,7 @@ impl App {
                 true
             }
             Key::X | Key::Y if !m.shift => true,
-            Key::D | Key::A | Key::L | Key::O | Key::Equals | Key::M if !m.shift && self.sketch.active.is_some() => {
+            Key::D | Key::A | Key::L | Key::O | Key::Equals | Key::M | Key::T | Key::S if !m.shift && self.sketch.active.is_some() => {
                 use crate::constraints::Kind;
                 let kind = match p.key {
                     Key::D => Kind::Dimension,
@@ -365,13 +514,11 @@ impl App {
                     Key::L => Kind::Lock,
                     Key::Equals => Kind::Equal,
                     Key::M => Kind::Midpoint,
-                    _ => {
-                        // Coincident for points, concentric for shapes.
-                        let pk = self.active_sketch().map(|sk| crate::constraints::Picked { shapes: &sk.shapes, elems: &self.sketch.elems, selected: &self.sketch.selected }.available());
-                        if pk.is_some_and(|a| a.contains(&Kind::Concentric)) { Kind::Concentric } else { Kind::Coincident }
-                    }
+                    Key::T => Kind::Tangent,
+                    Key::S => Kind::Symmetric,
+                    _ => Kind::Coincident,
                 };
-                self.add_constraint(kind);
+                self.constraint_command(kind);
                 true
             }
             Key::F => {
@@ -387,9 +534,13 @@ impl App {
             Key::Delete | Key::Backspace => {
                 if let Some(poly) = &mut self.sketch.poly {
                     poly.pts.pop();
+                    poly.snaps.pop();
                     if poly.pts.is_empty() {
                         self.sketch.poly = None;
                     }
+                } else if self.sketch.selected.is_empty() && !self.sketch.elems.is_empty() {
+                    // Only the origin / axes picked: just drop the picks.
+                    self.sketch.elems.clear();
                 } else if !self.sketch.selected.is_empty() {
                     self.delete_shapes();
                 } else if p.key == Key::Backspace {
@@ -398,8 +549,8 @@ impl App {
                         if self.doc.sketch(id).is_some_and(|s| !s.shapes.is_empty()) {
                             self.checkpoint("Delete Shape");
                             if let Some(s) = self.doc.sketch_mut(id) {
-                                s.shapes.pop();
-                                let n = s.shapes.len();
+                                let n = s.shapes.len() - 1;
+                                s.remove_shape(n);
                                 crate::constraints::remove_shapes(&mut s.constraints, &[n]);
                             }
                             self.clear_sketch_picks();
@@ -413,6 +564,8 @@ impl App {
                     self.sketch.poly = None;
                 } else if self.sketch.dim_edit.is_some() {
                     self.sketch.dim_edit = None;
+                } else if self.sketch.con_tool.is_some() {
+                    self.end_constraint_tool();
                 } else if !self.sketch.elems.is_empty() || self.sketch.con_sel.is_some() {
                     self.sketch.elems.clear();
                     self.sketch.con_sel = None;
@@ -426,6 +579,12 @@ impl App {
                 true
             }
             Key::Enter if self.sketch.dim_edit.is_some() => true,
+            Key::Enter if self.sketch.con_tool.is_some() => {
+                if !self.apply_constraint_tool() {
+                    self.end_constraint_tool();
+                }
+                true
+            }
             Key::Enter => {
                 if self.sketch.poly.is_some() {
                     crate::viewport::finish_polygon(self);
@@ -468,7 +627,7 @@ impl App {
         if let Some(s) = self.doc.sketch_mut(id) {
             sel.retain(|i| *i < s.shapes.len());
             for &i in sel.iter().rev() {
-                s.shapes.remove(i);
+                s.remove_shape(i);
             }
             crate::constraints::remove_shapes(&mut s.constraints, &sel);
         }
@@ -489,8 +648,8 @@ impl App {
             for i in &sel {
                 if let Some(mut sh) = s.shapes.get(*i).cloned() {
                     sh.translate(glam::DVec2::splat(step));
-                    map.push((*i, s.shapes.len()));
-                    s.shapes.push(sh);
+                    let c = s.is_construction(*i);
+                    map.push((*i, s.push_shape(sh, c)));
                 }
             }
             let copies = crate::constraints::copy_for(&s.constraints, &map);
@@ -509,7 +668,9 @@ impl App {
         }
         match p.key {
             Key::Escape => {
-                if self.tool == Tool::Picker {
+                if self.ui.surface_pick {
+                    self.ui.surface_pick = false;
+                } else if self.tool == Tool::Picker {
                     self.cancel_picker();
                 } else if self.tool == Tool::Extrude && self.sketch.active.is_some() {
                     // Back to editing the sketch.
@@ -538,6 +699,7 @@ impl App {
             Key::Backspace => {
                 if let Some(poly) = &mut self.sketch.poly {
                     poly.pts.pop();
+                    poly.snaps.pop();
                     if poly.pts.is_empty() {
                         self.sketch.poly = None;
                     }
@@ -547,7 +709,9 @@ impl App {
                         if self.doc.sketch(id).is_some_and(|s| !s.shapes.is_empty()) {
                             self.checkpoint("Delete Shape");
                             if let Some(s) = self.doc.sketch_mut(id) {
-                                s.shapes.pop();
+                                let n = s.shapes.len() - 1;
+                                s.remove_shape(n);
+                                crate::constraints::remove_shapes(&mut s.constraints, &[n]);
                             }
                         }
                     }

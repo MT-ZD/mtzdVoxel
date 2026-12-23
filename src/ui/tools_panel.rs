@@ -42,56 +42,160 @@ fn group_sep(ui: &mut Ui) {
     ui.add_space(4.0);
 }
 
+/// Width of the Tools column with labels.
+pub const LABELLED_W: f32 = 158.0;
+
+/// A group of tools: a titled divider with labels, a plain one without.
+fn section(ui: &mut Ui, labels: bool, title: &str, first: bool) {
+    if !labels {
+        if !first {
+            group_sep(ui);
+        }
+        return;
+    }
+    ui.add_space(if first { 0.0 } else { 6.0 });
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    ui.painter().text(r.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, title.to_uppercase(), egui::FontId::proportional(9.5), theme::TEXT_FAINT);
+}
+
+/// One tool: an icon button, or a row with the icon, name and key.
+fn tool_item(ui: &mut Ui, labels: bool, glyph: &str, name: &str, key: &str, selected: bool) -> egui::Response {
+    if !labels {
+        return widgets::tool_button(ui, glyph, selected);
+    }
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click_and_drag());
+    let p = ui.painter();
+    let bg = if selected {
+        theme::ACCENT.gamma_multiply(0.22)
+    } else if resp.hovered() {
+        theme::BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(r, theme::radius(), bg);
+    if selected {
+        p.rect_filled(Rect::from_min_size(r.min + vec2(0.0, 5.0), vec2(3.0, r.height() - 10.0)), 1.5, theme::ACCENT);
+    }
+    let fg = if selected || resp.hovered() { Color32::WHITE } else { theme::TEXT };
+    p.text(r.left_center() + vec2(16.0, 0.0), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(16.0), if selected { theme::ACCENT } else { fg });
+    p.text(r.left_center() + vec2(32.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(theme::FONT_MD), fg);
+    if !key.is_empty() {
+        let kr = Rect::from_min_size(r.right_center() - vec2(22.0, 8.0), vec2(16.0, 16.0));
+        p.rect_stroke(kr, 3.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+        p.text(kr.center(), egui::Align2::CENTER_CENTER, key, egui::FontId::proportional(9.5), theme::TEXT_DIM);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Default)
+}
+
+/// A model tool's first shortcut, if it's a single key.
+fn model_key(t: Tool) -> String {
+    Cmd::Tool(t).meta().keys.first().map(crate::commands::format_shortcut).filter(|k| k.chars().count() <= 2).unwrap_or_default()
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
+    let labels = app.settings.tool_labels;
     let frame = egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(5, 8));
-    egui::Panel::left("tools").exact_size(theme::TOOLS_W).resizable(false).frame(frame).show(ui, |ui| {
+    let w = if labels { LABELLED_W } else { theme::TOOLS_W };
+    egui::Panel::left("tools").exact_size(w).resizable(false).frame(frame).show(ui, |ui| {
         let full = ui.max_rect().expand2(vec2(5.0, 8.0));
         ui.painter().vline(full.right() - 0.5, full.y_range(), Stroke::new(1.0, theme::SEPARATOR));
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
+        // Labels on / off, at the bottom.
+        let toggle = Rect::from_min_size(pos2(full.left() + 5.0, full.bottom() - 34.0), vec2(30.0, 26.0));
+        let tr = ui.interact(toggle, ui.id().with("tool_labels"), Sense::click());
+        if tr.hovered() {
+            ui.painter().rect_filled(toggle, theme::radius(), theme::BG_HOVER);
+        }
+        ui.painter().text(toggle.center(), egui::Align2::CENTER_CENTER, if labels { icon::CARET_DOUBLE_LEFT } else { icon::CARET_DOUBLE_RIGHT }, egui::FontId::proportional(13.0), if tr.hovered() { theme::TEXT } else { theme::TEXT_DIM });
+        if widgets::tip(tr, if labels { "Hide tool names" } else { "Show tool names" }, None).clicked() {
+            app.settings.tool_labels = !labels;
+        }
+        let layout = if labels { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::top_down(egui::Align::Center) };
+        ui.with_layout(layout, |ui| {
+            ui.spacing_mut().item_spacing.y = if labels { 1.0 } else { 3.0 };
             let simple = |ui: &mut Ui, app: &mut App, t: Tool| {
-                let r = widgets::tool_button(ui, t.icon(), app.tool == t);
+                let r = tool_item(ui, labels, t.icon(), t.name(), &model_key(t), app.tool == t);
                 if tool_tip(r, t, "").clicked() {
                     app.set_tool(t);
                 }
             };
+            if app.mode == crate::pixel::Mode::Pixel {
+                use crate::pixel::Tool as P;
+                for (i, t) in P::ALL.into_iter().enumerate() {
+                    match i {
+                        0 => section(ui, labels, "Draw", true),
+                        2 => section(ui, labels, "Shapes", false),
+                        5 => section(ui, labels, "Fill & pick", false),
+                        7 => section(ui, labels, "Select", false),
+                        _ => {}
+                    }
+                    let key = format!("{:?}", t.key());
+                    let r = tool_item(ui, labels, t.icon(), t.name(), &key, app.pixel.tool == t);
+                    if widgets::tip_long(r, t.name(), Some(&key), t.hint()).clicked() {
+                        app.pixel.tool = t;
+                    }
+                }
+                ui.add_space(10.0);
+                color_chips(app, ui);
+                return;
+            }
             if app.tool.is_sketch() {
                 // Sketch mode: only the sketch tools, with their mode keys.
                 let keyed = |ui: &mut Ui, app: &mut App, t: Tool, key: &str| {
-                    let r = widgets::tool_button(ui, t.icon(), app.tool == t);
+                    let r = tool_item(ui, labels, t.icon(), t.name(), key, app.tool == t);
                     if widgets::tip_long(r, t.name(), Some(key), t.hint()).clicked() {
                         app.set_tool(t);
                     }
                 };
+                section(ui, labels, "Sketch", true);
                 keyed(ui, app, Tool::SketchSelect, "V");
-                group_sep(ui);
+                section(ui, labels, "Draw", false);
                 keyed(ui, app, Tool::SketchRect, "R");
                 keyed(ui, app, Tool::SketchCircle, "C");
                 keyed(ui, app, Tool::SketchPolygon, "P");
-                group_sep(ui);
-                let r = widgets::tool_button(ui, Tool::Extrude.icon(), false);
+                section(ui, labels, "Finish", false);
+                let r = tool_item(ui, labels, Tool::Extrude.icon(), "Extrude", "E", false);
                 if widgets::tip_long(r, "Extrude", Some("E"), "Extrude the sketch: add, cut, paint or make planes").clicked() {
                     app.set_tool(Tool::Extrude);
                 }
-                let r = widgets::tool_button(ui, egui_phosphor::regular::CHECK, false);
+                let r = tool_item(ui, labels, icon::CHECK, "Finish Sketch", "", false);
                 if widgets::tip_long(r, "Finish Sketch", Some("Esc"), "Leave sketch mode; the sketch stays in the Sketches panel").clicked() {
                     app.exit_sketch_mode();
                 }
                 return;
             }
+            section(ui, labels, "Select", true);
             simple(ui, app, Tool::Select);
-            group_sep(ui);
+            section(ui, labels, "Voxels", false);
             simple(ui, app, Tool::Build);
             simple(ui, app, Tool::BuildUp);
             simple(ui, app, Tool::Erase);
+            section(ui, labels, "Colour", false);
             simple(ui, app, Tool::Paint);
             simple(ui, app, Tool::Fill);
-            group_sep(ui);
+            if labels {
+                // Pixel mode, from here: pick a surface to paint in 2D.
+                let r = tool_item(ui, labels, icon::CHECKERBOARD, "Paint as Pixels", "", false);
+                if widgets::tip_long(r, "Paint as Pixels", Some("Shift+Tab"), "Click a flat surface or plane to open it in the Pixel mode: a 2D canvas with layers and pixel tools").clicked() {
+                    app.start_surface_pick();
+                }
+                let r = tool_item(ui, labels, icon::PROJECTOR_SCREEN, "Paint Whole Side", "", false);
+                if widgets::tip_long(r, "Paint Whole Side (projection)", None, "Paint the selected object from the side facing you as one 2D image: every pixel lands on the first face seen from that side, across steps and separate parts").clicked() {
+                    app.run_cmd(crate::commands::Cmd::ProjectSide, ui.ctx());
+                }
+            }
+            section(ui, labels, "Shapes", false);
             simple(ui, app, Tool::Plane);
-            let shown = if app.tool.is_sketch() { app.tool } else { app.sketch_tool };
-            tool_group(app, ui, Group::Sketch, shown);
+            if labels {
+                // Every sketch tool in the list (no flyout needed).
+                for t in Group::Sketch.tools() {
+                    simple(ui, app, t);
+                }
+            } else {
+                let shown = if app.tool.is_sketch() { app.tool } else { app.sketch_tool };
+                tool_group(app, ui, Group::Sketch, shown);
+            }
             simple(ui, app, Tool::Extrude);
-            group_sep(ui);
+            section(ui, labels, "View", false);
             simple(ui, app, Tool::Orbit);
             ui.add_space(10.0);
             color_chips(app, ui);

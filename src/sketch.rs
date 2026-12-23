@@ -217,20 +217,6 @@ impl Shape {
             Shape::Polygon { pts } => pts.iter_mut().for_each(|p| *p += d),
         }
     }
-
-    /// Distance from `p` to the outline.
-    pub fn outline_distance(&self, p: DVec2) -> f64 {
-        let pts = self.outline();
-        let n = pts.len();
-        (0..n)
-            .map(|i| {
-                let (a, b) = (pts[i], pts[(i + 1) % n]);
-                let ab = b - a;
-                let t = ((p - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
-                (a + ab * t - p).length()
-            })
-            .fold(f64::MAX, f64::min)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -243,16 +229,64 @@ pub struct Sketch {
     /// Relations and dimensions between the shapes' points and edges.
     #[serde(default)]
     pub constraints: Vec<crate::constraints::Constraint>,
+    /// Construction shapes (by index): guides for constraints, drawn
+    /// dashed, never part of the profile. Shorter than `shapes` when the
+    /// last shapes are ordinary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub construction: Vec<bool>,
 }
 
 impl Sketch {
+    pub fn is_construction(&self, i: usize) -> bool {
+        self.construction.get(i).copied().unwrap_or(false)
+    }
+
+    pub fn set_construction(&mut self, i: usize, on: bool) {
+        if self.construction.len() <= i {
+            if !on {
+                return;
+            }
+            self.construction.resize(i + 1, false);
+        }
+        self.construction[i] = on;
+        while self.construction.last() == Some(&false) {
+            self.construction.pop();
+        }
+    }
+
+    /// Add a shape (construction or not); returns its index.
+    pub fn push_shape(&mut self, shape: Shape, construction: bool) -> usize {
+        self.shapes.push(shape);
+        let i = self.shapes.len() - 1;
+        self.set_construction(i, construction);
+        i
+    }
+
+    /// Remove shape `i` (the caller fixes up the constraints).
+    pub fn remove_shape(&mut self, i: usize) -> Shape {
+        if i < self.construction.len() {
+            self.construction.remove(i);
+        }
+        self.shapes.remove(i)
+    }
+
+    /// The shapes that make the profile (not construction).
+    pub fn profile(&self) -> impl Iterator<Item = &Shape> {
+        self.shapes.iter().enumerate().filter(|(i, _)| !self.is_construction(*i)).map(|(_, s)| s)
+    }
+
+    /// Whether there's anything to extrude.
+    pub fn has_profile(&self) -> bool {
+        self.profile().next().is_some()
+    }
+
     /// Cells whose centres are inside an odd number of profiles.
     pub fn cells(&self) -> Vec<IVec2> {
-        if self.shapes.is_empty() {
+        if !self.has_profile() {
             return Vec::new();
         }
         let (mut lo, mut hi) = (DVec2::splat(f64::MAX), DVec2::splat(f64::MIN));
-        for s in &self.shapes {
+        for s in self.profile() {
             let (a, b) = s.bounds();
             lo = lo.min(a);
             hi = hi.max(b);
@@ -267,7 +301,7 @@ impl Sketch {
         for j in j0..j1 {
             for i in i0..i1 {
                 let p = DVec2::new(i as f64 + 0.5, j as f64 + 0.5);
-                let n = self.shapes.iter().filter(|s| s.contains(p)).count();
+                let n = self.profile().filter(|s| s.contains(p)).count();
                 if n % 2 == 1 {
                     out.push(IVec2::new(i, j));
                 }
@@ -428,7 +462,23 @@ mod tests {
     use crate::voxel::rgb;
 
     fn sk(shapes: Vec<Shape>) -> Sketch {
-        Sketch { id: 1, name: "S".into(), plane: SketchPlane::GROUND, shapes, visible: true, constraints: Vec::new() }
+        Sketch { id: 1, name: "S".into(), plane: SketchPlane::GROUND, shapes, visible: true, constraints: Vec::new(), construction: Vec::new() }
+    }
+
+    #[test]
+    fn construction_shapes_are_not_extruded() {
+        let mut s = sk(vec![Shape::Rect { a: DVec2::new(0.0, 0.0), b: DVec2::new(2.0, 2.0) }]);
+        let c = s.push_shape(Shape::Circle { c: DVec2::new(1.0, 1.0), r: 10.0 }, true);
+        assert_eq!(s.cells().len(), 4, "the construction circle neither adds nor cuts");
+        s.set_construction(c, false);
+        assert!(s.construction.is_empty());
+        assert!(s.cells().len() > 4);
+        s.set_construction(0, true);
+        s.set_construction(1, true);
+        assert!(!s.has_profile());
+        assert!(s.cells().is_empty());
+        s.remove_shape(0);
+        assert_eq!(s.construction, vec![true]);
     }
 
     #[test]
@@ -496,7 +546,6 @@ mod tests {
         assert_eq!(pts[1], DVec2::new(2.0, -1.0));
         let c = Shape::Circle { c: DVec2::ZERO, r: 2.0 };
         assert_eq!(Shape::drag_handle(&c, Handle::Radius, DVec2::new(0.0, 5.0)), Shape::Circle { c: DVec2::ZERO, r: 5.0 });
-        assert!((r.outline_distance(DVec2::new(2.0, 5.0)) - 1.0).abs() < 1e-9);
     }
 
     #[test]

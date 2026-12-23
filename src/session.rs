@@ -219,6 +219,7 @@ impl App {
     pub fn autosave(&mut self) {
         let f = own_file(self.doc_uid);
         let _ = std::fs::create_dir_all(recovery_dir());
+        self.store_pixel_tabs();
         if crate::io::save(&self.doc, &f, None).is_ok() {
             let _ = std::fs::write(meta_of(&f), serde_json::to_vec(&self.file_path).unwrap_or_default());
         }
@@ -231,6 +232,7 @@ impl App {
                 self.tab_for_new();
                 self.new_document();
                 self.doc = doc;
+                self.restore_pixel_tabs();
                 self.file_path = r.original.clone();
                 self.dirty = true;
                 self.ui.welcome_open = false;

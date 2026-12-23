@@ -110,6 +110,17 @@ pub struct Ghosts {
     pub paint: Ghost,
 }
 
+impl Ghosts {
+    /// Hide every hover preview (the selection stays).
+    pub fn clear_all(&mut self) {
+        self.brush.clear();
+        self.extrude.clear();
+        self.fill.clear();
+        self.layer.clear();
+        self.paint.clear();
+    }
+}
+
 fn hash_of(h: impl Hash) -> u64 {
     let mut s = std::collections::hash_map::DefaultHasher::new();
     h.hash(&mut s);
@@ -303,7 +314,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     // Move gizmo under the pointer.
     app.ui.gizmo_hover = if matches!(app.drag, Drag::None) && app.tool == Tool::Select { hover_pos.and_then(|p| app.gizmo_part_at(p)) } else { None };
-    app.sketch.hover = if app.tool == Tool::SketchSelect && matches!(app.drag, Drag::None) && app.sketch.con_hover.is_none() { hover_pos.and_then(|p| shape_under(app, p)) } else if matches!(app.drag, Drag::None) { None } else { app.sketch.hover };
+    if matches!(app.drag, Drag::None) {
+        let hit = if app.tool == Tool::SketchSelect && app.sketch.con_hover.is_none() { hover_pos.and_then(|p| sketch_hit(app, p, app.sketch.con_tool.is_none())) } else { None };
+        app.sketch.hover = hit.and_then(|h| h.shape.map(|s| (s, h.handle)));
+        app.sketch.hover_elem = hit.and_then(|h| h.elem);
+    }
     app.sketch_dof();
     let gizmo = gizmo_rect(rect);
     let over_gizmo = hover_pos.is_some_and(|p| gizmo.contains(p)) && matches!(app.drag, Drag::None);
@@ -320,7 +335,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             app.open_dimension(i);
         }
     }
-    update_ghosts(app);
+    let shift = ui.input(|i| i.modifiers.shift && !i.modifiers.alt);
+    let picks = matches!(app.drag, Drag::None) && picks_colour(app, ui.input(|i| i.modifiers));
+    let erase = ui.input(|i| i.modifiers.command);
+    update_ghosts(app, shift, picks, erase);
     cursor_icon(app, ui, &resp);
 
     // Render.
@@ -330,12 +348,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback { frame: Arc::new(frame) }));
 
     overlay_2d(app, ui, rect);
+    if app.ui.surface_pick {
+        surface_pick_banner(app, ui, rect);
+    }
+    if matches!(app.drag, Drag::Fly) {
+        fly_hint(app, ui, rect);
+    }
+    if let Some(p) = app.ui.pointer.filter(|_| picks && !over_gizmo && !app.ui.surface_pick) {
+        let c = sample_colour(app, app.hover.as_ref()).map(|c| crate::document::Rgba::from_voxel(c).to_color32(1.0));
+        crate::ui::widgets::eyedropper_cursor(ui, p, c);
+    }
     draw_gizmo(app, ui, gizmo);
     sketch_banner(app, ui, rect);
     if ui.data(|d| d.get_temp::<bool>(egui::Id::new("vp_ctx")).unwrap_or(false)) {
         ui.data_mut(|d| d.remove::<bool>(egui::Id::new("vp_ctx")));
         if let Some(p) = hover_pos.or(resp.interact_pointer_pos()) {
-            app.ui.ctx_menu = Some(crate::ui::CtxMenu { pos: p, objects: false, opened_frame: true });
+            app.ui.ctx_menu = Some(crate::ui::CtxMenu { pos: p, objects: false, opened_frame: true, pick: app.hover });
         }
     }
     if app.ui.cam_anim.is_some() || meshed > 0 {
@@ -349,13 +377,17 @@ fn button_navigates(app: &App, b: PointerButton, space: bool) -> bool {
     let on_surface = app.hover.is_some_and(|h| h.obj.is_some());
     match b {
         PointerButton::Middle => true,
-        // Right button erases with Build and Plane when over a surface.
-        PointerButton::Secondary => !(matches!(app.tool, Tool::Build | Tool::Plane | Tool::BuildUp) && on_surface),
+        // Right button flies (or orbits); Build Up digs with it on a
+        // surface; with flying off, Build and Plane erase with it there.
+        PointerButton::Secondary => {
+            let tool_uses = if app.settings.right_drag_fly { app.tool == Tool::BuildUp } else { matches!(app.tool, Tool::Build | Tool::Plane | Tool::BuildUp) };
+            !(tool_uses && on_surface)
+        }
         PointerButton::Primary => {
             space
                 || app.tool == Tool::Orbit
 
-                || (app.tool == Tool::SketchSelect && app.sketch.hover.is_none() && app.sketch.con_hover.is_none())
+                || (app.tool == Tool::SketchSelect && app.sketch.hover.is_none() && app.sketch.hover_elem.is_none() && app.sketch.con_hover.is_none())
                 || (app.tool == Tool::Extrude && !near_extrude_handle(app))
         }
         _ => false,
@@ -399,7 +431,33 @@ fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gi
             app.ui.cam_anim = None;
         }
     }
-    if let Some(pr) = &mut press {
+    let flying = press.as_ref().is_some_and(|p| p.button == PointerButton::Secondary) && app.settings.right_drag_fly;
+    if let Some(pr) = press.as_mut().filter(|_| flying) {
+        // Flying starts once the mouse moves or a fly key is pressed (a
+        // plain right-click still opens the menu).
+        let keys = ui.input(|i| FLY_KEYS.iter().any(|k| i.key_down(*k)));
+        if !matches!(app.drag, Drag::Fly) && (keys || pos.is_some_and(|p| p.distance(pr.at) > 3.0)) {
+            pr.moved = true;
+            app.drag = Drag::Fly;
+            app.camera.ortho = false;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+        }
+        if matches!(app.drag, Drag::Fly) {
+            fly(app, ui);
+        }
+        if released.contains(&pr.button) {
+            if !pr.moved {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("vp_ctx"), true));
+            }
+            press = None;
+            if matches!(app.drag, Drag::Fly) {
+                app.drag = Drag::None;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+            }
+        }
+    } else if let Some(pr) = &mut press {
         if pos.is_some_and(|p| p.distance(pr.at) > 3.0) {
             pr.moved = true;
         }
@@ -429,7 +487,7 @@ fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gi
         None => d.remove::<Press>(press_id),
     });
     // Zoom: wheel / pinch toward the surface under the pointer.
-    if resp.hovered() {
+    if resp.hovered() && !matches!(app.drag, Drag::Fly) {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let mut f = 1.0;
         if scroll.abs() > 0.0 {
@@ -444,6 +502,41 @@ fn navigation(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, over_gi
             app.camera.zoom(f, anchor);
         }
     }
+}
+
+/// Keys that fly the camera while the right button is held.
+pub const FLY_KEYS: [egui::Key; 6] = [egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D, egui::Key::Q, egui::Key::E];
+
+/// One frame of flying: the mouse turns the view about the eye, W A S D
+/// move along it, Q / E down and up; Shift is faster, Alt slower; the
+/// wheel sets the speed.
+fn fly(app: &mut App, ui: &Ui) {
+    let (raw, delta, dt, scroll, mods, keys) = ui.input(|i| {
+        let raw = i.raw.events.iter().filter_map(|e| if let egui::Event::MouseMoved(d) = e { Some(*d) } else { None }).fold(egui::Vec2::ZERO, |a, b| a + b);
+        let any_raw = i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseMoved(_)));
+        let wheel: f32 = i.raw.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, unit, .. } = e { Some(if *unit == egui::MouseWheelUnit::Line { delta.y } else { delta.y / 50.0 }) } else { None }).sum();
+        (any_raw.then_some(raw), i.pointer.delta(), i.stable_dt.min(0.1), wheel, i.modifiers, FLY_KEYS.map(|k| i.key_down(k)))
+    });
+    // Raw mouse motion (the cursor is locked); else the pointer's.
+    let d = raw.unwrap_or(delta);
+    let cam = &mut app.camera;
+    let eye = cam.eye();
+    cam.yaw -= d.x * 0.0045;
+    cam.pitch = (cam.pitch + d.y * 0.0045).clamp(-1.55, 1.55);
+    cam.target = eye - cam.back() * cam.distance;
+    if scroll != 0.0 {
+        app.settings.fly_speed = (app.settings.fly_speed * 1.2f32.powf(scroll)).clamp(0.25, 200.0);
+    }
+    let [w, a, s, dk, q, e] = keys.map(|k| k as i32 as f32);
+    let fwd = -cam.back();
+    let v = fwd * (w - s) + cam.right() * (dk - a) + Vec3::Y * (e - q);
+    if v.length_squared() > 0.0 {
+        let boost = if mods.shift { 3.0 } else if mods.alt { 0.3 } else { 1.0 };
+        let speed = app.settings.fly_speed * app.doc.vpm as f32 * boost;
+        cam.target += v.normalize() * speed * dt;
+    }
+    app.ui.cam_anim = None;
+    ui.ctx().request_repaint();
 }
 
 /// Tool interaction with the primary button, and right-button erasing.
@@ -467,8 +560,17 @@ fn tool_input(app: &mut App, ui: &Ui, resp: &egui::Response, ray: Option<&Ray>) 
     if app.tool.is_sketch() {
         let plane = app.sketch_plane(app.hover.as_ref());
         app.sketch.cursor = plane.zip(ray).and_then(|(pl, r)| app.on_plane(pl, r));
+        app.sketch.snap_to = None;
+        if matches!(app.tool, Tool::SketchRect | Tool::SketchCircle | Tool::SketchPolygon) {
+            if let (Some(grid), Some(p)) = (app.sketch.cursor, pointer) {
+                let (at, snap) = draw_cursor(app, p, grid, mods);
+                app.sketch.cursor = Some(at);
+                app.sketch.snap_to = snap;
+                app.sketch.hover_elem = snap;
+            }
+        }
     }
-    if matches!(app.drag, Drag::Orbit | Drag::Pan) {
+    if matches!(app.drag, Drag::Orbit | Drag::Pan | Drag::Fly) {
         return;
     }
     // R rotation follows the pointer: left click confirms, right click cancels.
@@ -510,6 +612,19 @@ fn tool_input(app: &mut App, ui: &Ui, resp: &egui::Response, ray: Option<&Ray>) 
                     continue;
                 }
                 let Some(pos) = pointer else { break };
+                if app.ui.surface_pick {
+                    // Picking the surface for the Pixel mode: left picks, right cancels.
+                    match (b, app.hover.filter(|p| p.obj.is_some())) {
+                        (PointerButton::Primary, Some(p)) => {
+                            if app.enter_pixel(&p) {
+                                app.ui.surface_pick = false;
+                            }
+                        }
+                        (PointerButton::Secondary, _) => app.ui.surface_pick = false,
+                        _ => {}
+                    }
+                    break;
+                }
                 match b {
                     PointerButton::Primary => press(app, r, pos, mods),
                     PointerButton::Secondary if app.tool == Tool::BuildUp => start_build_up(app, r, PointerButton::Secondary),
@@ -540,7 +655,7 @@ fn tool_input(app: &mut App, ui: &Ui, resp: &egui::Response, ray: Option<&Ray>) 
 fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
     let pick = app.hover;
     // Alt picks a colour with the colour tools.
-    if mods.alt && matches!(app.tool, Tool::Build | Tool::Paint | Tool::Fill | Tool::Plane) {
+    if mods.alt && app.tool != Tool::Picker && picks_colour(app, mods) {
         pick_colour(app, pick.as_ref());
         return;
     }
@@ -570,6 +685,9 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
             app.ref_selected = false;
             app.drag = Drag::BoxSelect { start: pos, mode: crate::voxel_select::SelMode::from_mods(mods) };
         }
+        Tool::Paint if mods.shift => paint_line(app, ray, pos),
+        // Ctrl+click erases with Build and Plane (the right button flies).
+        Tool::Build | Tool::Plane if mods.command => start_stroke(app, ray, pos, Tool::Erase, PointerButton::Primary),
         Tool::Build | Tool::Erase | Tool::Paint | Tool::Plane => start_stroke(app, ray, pos, app.tool, PointerButton::Primary),
         Tool::BuildUp => start_build_up(app, ray, PointerButton::Primary),
         Tool::Fill => {
@@ -601,34 +719,48 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
                 app.sketch.elems.clear();
                 return;
             }
-            let (Some((idx, handle)), Some(plane)) = (app.sketch.hover, app.sketch_plane(None)) else { return };
+            let elem = app.sketch.hover_elem;
+            app.sketch.press_elem = elem;
+            // The constraint tool: every click picks.
+            if app.sketch.con_tool.is_some() {
+                match elem {
+                    Some(e) => app.constraint_tool_pick(e),
+                    None => app.constraint_tool_empty_click(),
+                }
+                return;
+            }
             app.sketch.con_sel = None;
-            if mods.shift {
-                // Shift-click a handle adds its point / edge to the picks;
-                // elsewhere it toggles the shape.
-                let elem = handle.zip(app.active_sketch().and_then(|s| s.shapes.get(idx))).and_then(|(h, s)| crate::constraints::handle_elem(idx, s, h));
+            let hover = app.sketch.hover;
+            if mods.shift || mods.command {
+                // Shift / Ctrl-click adds a point, edge or circle to the
+                // picks (or takes it out); inside a shape it toggles it.
                 if let Some(e) = elem {
                     if let Some(i) = app.sketch.elems.iter().position(|x| *x == e) {
                         app.sketch.elems.remove(i);
                     } else {
                         app.sketch.elems.push(e);
                     }
-                    if !app.sketch.selected.contains(&idx) {
+                } else if let Some((idx, _)) = hover {
+                    if let Some(i) = app.sketch.selected.iter().position(|s| *s == idx) {
+                        app.sketch.selected.remove(i);
+                    } else {
                         app.sketch.selected.push(idx);
                     }
-                } else if let Some(i) = app.sketch.selected.iter().position(|s| *s == idx) {
-                    app.sketch.selected.remove(i);
-                } else {
-                    app.sketch.selected.push(idx);
                 }
                 return;
             }
-            if handle.is_some() || !app.sketch.selected.contains(&idx) {
+            let (Some((idx, handle)), Some(plane)) = (hover, app.sketch_plane(None)) else {
+                // The origin or an axis: picked straight away (they don't move).
+                app.sketch.elems = elem.into_iter().collect();
+                app.sketch.selected.clear();
+                return;
+            };
+            if elem.is_some() || !app.sketch.selected.contains(&idx) {
                 app.sketch.selected = vec![idx];
             }
             let Some(start) = app.on_plane(plane, ray) else { return };
             let Some(sk) = app.sketch.active.and_then(|id| app.doc.sketch(id)) else { return };
-            let ids: Vec<usize> = if handle.is_some() { vec![idx] } else { app.sketch.selected.clone() };
+            let ids: Vec<usize> = if elem.is_some() { vec![idx] } else { app.sketch.selected.clone() };
             let orig: Vec<(usize, Shape)> = ids.into_iter().filter_map(|i| sk.shapes.get(i).map(|s| (i, s.clone()))).collect();
             app.checkpoint("Edit Shape");
             app.drag = Drag::ShapeEdit { handle: handle.map(|h| (idx, h)), start, orig, changed: false };
@@ -642,7 +774,8 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
                 }
                 return;
             };
-            let Some(at) = app.on_plane(plane, ray) else { return };
+            let Some(at) = app.sketch.cursor.or_else(|| app.on_plane(plane, ray)) else { return };
+            let snap = app.sketch.snap_to;
             if app.tool == Tool::SketchPolygon {
                 let first = app.sketch.poly.as_ref().filter(|p| p.pts.len() >= 3).map(|p| p.pts[0]);
                 let closes = first.is_some_and(|f| app.project(plane.to_world(f)).zip(app.project(plane.to_world(at))).is_some_and(|(a, b)| a.distance(b) < 9.0));
@@ -652,6 +785,7 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
                     let poly = app.sketch.poly.get_or_insert_with(PolyDraft::default);
                     if poly.pts.last() != Some(&at) {
                         poly.pts.push(at);
+                        poly.snaps.push(snap);
                     }
                 }
             } else if app.sketch.draft.is_some() {
@@ -663,7 +797,7 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
                 let (u, v) = plane.axes();
                 let order = |a: usize| crate::axes::ORDER.iter().position(|x| *x == a);
                 let field = if app.tool == Tool::SketchRect && order(v) < order(u) { 1 } else { 0 };
-                app.sketch.draft = Some(crate::app::ShapeDraft { start: at, fields: Default::default(), field, press_at: pos });
+                app.sketch.draft = Some(crate::app::ShapeDraft { start: at, fields: Default::default(), field, press_at: pos, snap });
                 app.drag = Drag::Shape;
             }
         }
@@ -681,6 +815,28 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
 /// Index into `DIRS` of a face normal.
 pub fn dir_index(n: IVec3) -> usize {
     mesher::DIRS.iter().position(|d| *d == n).unwrap_or(2)
+}
+
+/// Shift+click with Paint: a straight line from where the last Paint stroke
+/// ended to the pointer, following the surface under the line on screen.
+/// Without an earlier stroke on this object it's an ordinary click.
+fn paint_line(app: &mut App, ray: &Ray, pos: Pos2) {
+    let from = paint_line_start(app);
+    start_stroke(app, ray, pos, Tool::Paint, PointerButton::Primary);
+    let Some(from) = from else { return };
+    if let Drag::Stroke(s) = &mut app.drag {
+        // Undo the plain dab start_stroke made, then sample from the start.
+        s.last = None;
+        s.last_pos = Some(from);
+    }
+    stroke_to(app, ray, pos);
+}
+
+/// Screen point a Shift+click Paint line starts from, if there is one.
+pub fn paint_line_start(app: &App) -> Option<Pos2> {
+    let (obj, p) = app.last_paint?;
+    let target = app.hover.and_then(|h| h.obj)?;
+    (target == obj && app.doc.get(obj).is_some()).then(|| app.project(p)).flatten()
 }
 
 /// Begin a Build / Erase / Paint / Plane stroke at the pointer.
@@ -713,7 +869,7 @@ fn start_stroke(app: &mut App, ray: &Ray, pos: Pos2, tool: Tool, button: Pointer
         crate::app::Lock { axis: a, coord: k.pos[a], face: k.pos[a] as f32, planes: true }
     });
     let base = (tool != Tool::Plane).then(|| app.history.undo.last().map(|s| s.doc.clone()).unwrap_or_else(|| app.doc.clone()));
-    app.drag = Drag::Stroke(crate::app::Stroke { tool, button, obj, lock, base, last: None, last_pos: None, changed: 0 });
+    app.drag = Drag::Stroke(crate::app::Stroke { tool, button, obj, lock, base, last: None, last_pos: None, last_point: None, changed: 0 });
     stroke_to(app, ray, pos);
 }
 
@@ -809,14 +965,24 @@ fn start_build_up(app: &mut App, _ray: &Ray, button: PointerButton) {
     app.drag = Drag::BuildUp { base, obj, region, dir, grab, start, layers: start, button };
 }
 
-fn pick_colour(app: &mut App, pick: Option<&Pick>) {
-    let Some(p) = pick else { return };
-    let Some(o) = p.obj.and_then(|id| app.doc.get(id)) else { return };
+/// Whether a click picks a colour: the eyedropper, or Alt with a colour tool.
+fn picks_colour(app: &App, mods: egui::Modifiers) -> bool {
+    app.tool == Tool::Picker || mods.alt && matches!(app.tool, Tool::Build | Tool::Paint | Tool::Fill | Tool::Plane)
+}
+
+/// The colour of the voxel face or plane under the pointer.
+fn sample_colour(app: &App, pick: Option<&Pick>) -> Option<u32> {
+    let p = pick?;
+    let o = p.obj.and_then(|id| app.doc.get(id))?;
     let c = match p.hit.plane {
         Some(k) => o.vol.plane(PlaneKey { axis: k.axis, pos: k.pos - o.offset }),
         None => o.vol.face_color(p.hit.cell - o.offset, dir_index(p.hit.normal)),
     };
-    if c >> 24 != 0 {
+    (c >> 24 != 0).then_some(c)
+}
+
+fn pick_colour(app: &mut App, pick: Option<&Pick>) {
+    if let Some(c) = sample_colour(app, pick) {
         app.primary = crate::document::Rgba::from_voxel(c);
         app.cancel_picker();
     }
@@ -946,6 +1112,11 @@ fn release(app: &mut App, _mods: egui::Modifiers) {
     let drag = std::mem::replace(&mut app.drag, Drag::None);
     match drag {
         Drag::Stroke(s) => {
+            if s.tool == Tool::Paint {
+                if let Some(p) = s.last_point {
+                    app.last_paint = Some((s.obj, p));
+                }
+            }
             if s.changed == 0 {
                 app.history.undo.pop();
                 // A Build on nothing may have created an empty object.
@@ -975,9 +1146,9 @@ fn release(app: &mut App, _mods: egui::Modifiers) {
         }
         Drag::ShapeEdit { changed: false, handle, .. } => {
             app.history.undo.pop();
-            // A click on a handle picks its point or edge.
-            let elem = handle.and_then(|(i, h)| app.active_sketch().and_then(|s| s.shapes.get(i)).and_then(|s| crate::constraints::handle_elem(i, s, h)));
-            app.sketch.elems = elem.into_iter().collect();
+            // A click picks the point, edge or circle (inside a shape: none).
+            let _ = handle;
+            app.sketch.elems = app.sketch.press_elem.into_iter().collect();
         }
         Drag::Shape => {
             // Dragged out in one go: place on release. A click (no real
@@ -993,17 +1164,26 @@ fn release(app: &mut App, _mods: egui::Modifiers) {
 
 pub fn finish_polygon(app: &mut App) {
     let Some(poly) = app.sketch.poly.take() else { return };
-    let mut pts = poly.pts;
-    pts.dedup();
+    // Drop repeated points (keeping what each snapped to).
+    let mut pts: Vec<DVec2> = Vec::new();
+    let mut snaps = Vec::new();
+    for (i, p) in poly.pts.iter().enumerate() {
+        if pts.last() != Some(p) {
+            pts.push(*p);
+            snaps.push(poly.snaps.get(i).copied().flatten());
+        }
+    }
     if pts.len() < 3 {
         return;
     }
     if let Some(id) = app.sketch.active {
         app.checkpoint("Sketch Polygon");
-        if let Some(s) = app.doc.sketch_mut(id) {
-            s.shapes.push(Shape::Polygon { pts });
-            s.visible = true;
-        }
+        let construction = app.sketch.construction;
+        let Some(s) = app.doc.sketch_mut(id) else { return };
+        let i = s.push_shape(Shape::Polygon { pts }, construction);
+        s.visible = true;
+        let inferred = snaps.iter().enumerate().filter_map(|(k, e)| e.map(|e| (crate::constraints::Pt::Vertex(k), e))).collect::<Vec<_>>();
+        app.add_inferred(i, &inferred);
     }
 }
 
@@ -1136,8 +1316,15 @@ fn stamp_at(app: &mut App, ray: &Ray) {
             tools::stamp(&mut o.vol, &cells, op, color)
         }
     };
+    let mut point = cell.as_vec3() + 0.5;
+    if on_plane {
+        point[axis] = cell[axis] as f32;
+    } else {
+        point += mesher::DIRS[dir].as_vec3() * 0.5;
+    }
     if let Drag::Stroke(s) = &mut app.drag {
         s.last = Some(cell);
+        s.last_point = Some(point);
         s.changed += changed;
     }
 }
@@ -1153,7 +1340,7 @@ fn sketch_banner(app: &mut App, ui: &mut Ui, rect: Rect) {
         Some((name, a)) => format!("{}  {name} · {}", egui_phosphor::regular::PENCIL_RULER, crate::axes::plane_name(*a as usize)),
         None => format!("{}  New sketch", egui_phosphor::regular::PENCIL_RULER),
     };
-    let keys = if app.tool == Tool::Extrude { "Drag the arrow · Enter apply · Esc back to the sketch" } else if sk.is_none() { "Click a point · X / Y / Z plane" } else { "V edit · R C P draw · D dimension · A align · O coincident · L lock · E extrude · Z x-ray · Esc exit" };
+    let keys = if app.tool == Tool::Extrude { "Drag the arrow · Enter apply · Esc back to the sketch" } else if sk.is_none() { "Click a point · X / Y / Z plane" } else { "V edit · R C P draw · D dimension · O coincident · T tangent · A align · L lock · E extrude · Esc exit" };
     let pos = rect.center_top() + vec2(0.0, 10.0);
     egui::Area::new(egui::Id::new("sketch_banner")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::new()
@@ -1177,47 +1364,199 @@ fn sketch_banner(app: &mut App, ui: &mut Ui, rect: Rect) {
                 });
             });
     });
+    // The constraint tool's prompt: what to pick next.
+    if let Some(kind) = app.sketch.con_tool.filter(|_| app.tool == Tool::SketchSelect) {
+        let n = app.sketch.elems.len();
+        let ready = app.active_sketch().is_some_and(|sk| n > 0 && crate::constraints::Picked { shapes: &sk.shapes, elems: &app.sketch.elems, selected: &[] }.state(kind) == crate::constraints::PickState::ReadyMore);
+        let text = if ready { format!("{n} picked · Enter or click empty space applies · or pick one more") } else if n > 0 { format!("{n} picked · pick {}", kind.prompt()) } else { format!("Pick {}", kind.prompt()) };
+        egui::Area::new(egui::Id::new("con_tool_banner")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(pos + vec2(0.0, 40.0)).show(ui.ctx(), |ui| {
+            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0x14, 0x22, 0x30, 240)).stroke(Stroke::new(1.0, CONSTRAINT)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    paint_glyph(ui.painter(), r, kind, CONSTRAINT, None);
+                    ui.label(egui::RichText::new(kind.name()).size(theme::FONT_MD).strong().color(theme::TEXT));
+                    ui.label(egui::RichText::new(text).size(theme::FONT_SM).color(theme::TEXT_DIM));
+                    if crate::ui::widgets::tip(ui.button("Done"), "Stop adding this constraint", Some("Esc")).clicked() {
+                        app.end_constraint_tool();
+                    }
+                });
+            });
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Sketch shape editing
 // ---------------------------------------------------------------------------
 
-/// The shape (and handle) under screen point `p`. Handles of the selected
-/// shapes and of the shape under the pointer can be grabbed.
-fn shape_under(app: &App, p: Pos2) -> Option<(usize, Option<crate::sketch::Handle>)> {
-    let sk = app.sketch.active.and_then(|id| app.doc.sketch(id))?;
-    let plane = sk.plane;
-    let body = shape_body_under(app, p);
-    let mut best: Option<(f32, usize, crate::sketch::Handle)> = None;
-    for i in app.sketch.selected.iter().copied().chain(body) {
-        let Some(s) = sk.shapes.get(i) else { continue };
-        for (h, at) in s.handles() {
-            if let Some(q) = app.project(plane.to_world(at)) {
-                let d = q.distance(p);
-                if d < 8.0 && best.is_none_or(|b| d < b.0) {
-                    best = Some((d, i, h));
-                }
+/// What's under the pointer in the active sketch.
+#[derive(Clone, Copy, Debug)]
+pub struct SketchHit {
+    /// The point, edge, circle rim or axis (constraint target).
+    pub elem: Option<crate::constraints::Elem>,
+    /// Its shape (None for the origin and axes).
+    pub shape: Option<usize>,
+    /// The handle a drag moves.
+    pub handle: Option<crate::sketch::Handle>,
+    /// The pointer moved onto the element (sketch coordinates).
+    pub at: DVec2,
+}
+
+/// Points per sketch unit at a sketch point, and where screen point `p`
+/// meets the active sketch's plane.
+fn sketch_at(app: &App, p: Pos2) -> Option<(DVec2, f64)> {
+    let plane = app.sketch_plane(None)?;
+    let ray = app.ray_at(p);
+    let t = ray.hit_plane(plane.normal(), plane.offset as f32).or_else(|| ray.hit_plane(-plane.normal(), -(plane.offset as f32)))?;
+    let px = app.project(ray.at(t)).zip(app.project(ray.at(t) + plane_tangent(plane))).map(|(a, b)| a.distance(b)).unwrap_or(10.0).max(0.01);
+    Some((plane.to_sketch(ray.at(t)), px as f64))
+}
+
+/// The point, edge or circle of any shape (or the origin / an axis) under
+/// screen point `p`; else the shape whose inside is there. Points win over
+/// edges, edges over insides. `handles`: the selected shapes' extra
+/// handles (edge middles, the radius) count too.
+pub fn sketch_hit(app: &App, p: Pos2, handles: bool) -> Option<SketchHit> {
+    use crate::constraints::{self as cs, EdgeRef, Elem, PointRef, Pt, ORIGIN};
+    use crate::sketch::Handle;
+    let sk = app.active_sketch()?;
+    let (at, px) = sketch_at(app, p)?;
+    let near = |q: DVec2| (q - at).length() * px;
+    // Points (and the origin).
+    let mut best: Option<(f64, SketchHit)> = None;
+    let consider = |d: f64, h: SketchHit, best: &mut Option<(f64, SketchHit)>| {
+        if best.as_ref().is_none_or(|b| d < b.0) {
+            *best = Some((d, h));
+        }
+    };
+    for (i, s) in sk.shapes.iter().enumerate() {
+        for pt in cs::shape_points(s) {
+            let Some(q) = cs::point(s, pt) else { continue };
+            let d = near(q);
+            if d < 9.0 {
+                let handle = match pt {
+                    Pt::Corner(k) => Handle::Corner(k),
+                    Pt::Center => Handle::Center,
+                    Pt::Vertex(k) => Handle::Vertex(k),
+                };
+                consider(d, SketchHit { elem: Some(Elem::Point(PointRef { shape: i, pt })), shape: Some(i), handle: Some(handle), at: q }, &mut best);
             }
         }
     }
-    if let Some((_, i, h)) = best {
-        return Some((i, Some(h)));
+    if near(DVec2::ZERO) < 9.0 {
+        consider(near(DVec2::ZERO) - 0.5, SketchHit { elem: Some(Elem::Point(PointRef { shape: ORIGIN, pt: Pt::Center })), shape: None, handle: None, at: DVec2::ZERO }, &mut best);
     }
-    body.map(|i| (i, None))
+    if let Some((_, h)) = best {
+        return Some(h);
+    }
+    // The selected shapes' other handles.
+    if handles {
+        for &i in &app.sketch.selected {
+            let Some(s) = sk.shapes.get(i) else { continue };
+            for (h, q) in s.handles() {
+                let d = near(q);
+                if d >= 8.0 {
+                    continue;
+                }
+                let elem = match h {
+                    Handle::Radius => Some(Elem::Curve(i)),
+                    _ => cs::handle_elem(i, s, h),
+                };
+                if matches!(h, Handle::Mid(_) | Handle::Edge(_) | Handle::Radius) {
+                    consider(d, SketchHit { elem, shape: Some(i), handle: Some(h), at: q }, &mut best);
+                }
+            }
+        }
+        if let Some((_, h)) = best {
+            return Some(h);
+        }
+    }
+    // Edges and circle rims.
+    let seg = |a: DVec2, b: DVec2| {
+        let ab = b - a;
+        let t = ((at - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+        a + ab * t
+    };
+    for (i, s) in sk.shapes.iter().enumerate() {
+        if let Shape::Circle { c, r } = s {
+            let d = ((at - *c).length() - r).abs() * px;
+            if d < 6.0 {
+                let q = *c + (at - *c).normalize_or(DVec2::X) * *r;
+                consider(d, SketchHit { elem: Some(Elem::Curve(i)), shape: Some(i), handle: Some(Handle::Radius), at: q }, &mut best);
+            }
+            continue;
+        }
+        for e in 0..cs::edge_count(s) {
+            let Some((a, b)) = cs::edge_points(s, e) else { continue };
+            let q = seg(a, b);
+            let d = near(q);
+            if d < 6.0 {
+                let handle = matches!(s, Shape::Rect { .. }).then_some(Handle::Edge(e as u8));
+                consider(d, SketchHit { elem: Some(Elem::Edge(EdgeRef { shape: i, edge: e })), shape: Some(i), handle, at: q }, &mut best);
+            }
+        }
+    }
+    if let Some((_, h)) = best {
+        return Some(h);
+    }
+    // Inside a shape (construction shapes only count by their outline).
+    if let Some(i) = sk.shapes.iter().enumerate().rev().find(|(i, s)| !sk.is_construction(*i) && s.contains(at)).map(|(i, _)| i) {
+        return Some(SketchHit { elem: None, shape: Some(i), handle: None, at });
+    }
+    // The axes.
+    for (k, d) in [(0usize, at.y.abs() * px), (1, at.x.abs() * px)] {
+        if d < 6.0 {
+            let q = if k == 0 { DVec2::new(at.x, 0.0) } else { DVec2::new(0.0, at.y) };
+            consider(d, SketchHit { elem: Some(Elem::Edge(EdgeRef { shape: ORIGIN, edge: k })), shape: None, handle: None, at: q }, &mut best);
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// Where the drawing cursor goes: onto a nearby point, edge, circle or
+/// axis (what it snapped to), else the grid. Ctrl turns snapping off.
+fn draw_cursor(app: &App, p: Pos2, grid: DVec2, mods: egui::Modifiers) -> (DVec2, Option<crate::constraints::Elem>) {
+    if mods.command {
+        return (grid, None);
+    }
+    match sketch_hit(app, p, false) {
+        Some(SketchHit { elem: Some(e @ crate::constraints::Elem::Edge(r)), at, .. }) => {
+            // Along a line, keep to the grid: the grid point moved onto it.
+            let Some((a, b)) = app.active_sketch().and_then(|s| crate::constraints::edge_at(&s.shapes, r)) else { return (at, Some(e)) };
+            let d = (b - a).normalize_or_zero();
+            let q = a + d * (grid - a).dot(d);
+            let close = sketch_at(app, p).is_some_and(|(_, px)| (q - at).length() * px < 6.0);
+            (if close { q } else { at }, Some(e))
+        }
+        Some(SketchHit { elem: Some(e), at, .. }) => (at, Some(e)),
+        _ => (grid, None),
+    }
 }
 
 /// The topmost shape whose outline or inside is under screen point `p`.
-fn shape_body_under(app: &App, p: Pos2) -> Option<usize> {
-    let sk = app.sketch.active.and_then(|id| app.doc.sketch(id))?;
-    let plane = sk.plane;
-    let ray = app.ray_at(p);
-    let t = ray.hit_plane(plane.normal(), plane.offset as f32).or_else(|| ray.hit_plane(-plane.normal(), -(plane.offset as f32)))?;
-    let at = plane.to_sketch(ray.at(t));
-    // Outline tolerance: about 6 points in sketch units.
-    let px = app.project(ray.at(t)).zip(app.project(ray.at(t) + plane_tangent(plane))).map(|(a, b)| a.distance(b)).unwrap_or(10.0).max(0.01);
-    let tol = 6.0 / px as f64;
-    sk.shapes.iter().enumerate().rev().find(|(_, s)| s.outline_distance(at) <= tol || s.contains(at)).map(|(i, _)| i)
+/// Construction sketch shapes.
+const CONSTRUCTION: Color32 = Color32::from_rgb(0x7C, 0xB4, 0xFF);
+
+/// A closed outline as dashes: `on` long, `off` apart (sketch units).
+fn dashed(pts: &[DVec2], on: f64, off: f64) -> Vec<(DVec2, DVec2)> {
+    let mut out = Vec::new();
+    // Where in the dash pattern the walk is.
+    let mut phase = 0.0;
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        let len = a.distance(b);
+        let mut t = 0.0;
+        while t < len {
+            let (drawing, left) = if phase < on { (true, on - phase) } else { (false, on + off - phase) };
+            let step = left.min(len - t);
+            if drawing {
+                out.push((a.lerp(b, t / len), a.lerp(b, (t + step) / len)));
+            }
+            t += step;
+            phase = (phase + step) % (on + off);
+        }
+    }
+    out
 }
 
 /// A unit vector along the sketch plane's first axis.
@@ -1327,11 +1666,11 @@ fn reference_geometry(app: &App, tris: &mut Vec<crate::render::TriVertex>, lines
 /// World anchor of the active sketch's extrude arrow: (base, normal).
 fn extrude_axis(app: &App) -> Option<(Vec3, Vec3)> {
     let s = app.sketch.active.and_then(|id| app.doc.sketch(id))?;
-    if s.shapes.is_empty() {
+    if !s.has_profile() {
         return None;
     }
     let (mut lo, mut hi) = (DVec2::splat(f64::MAX), DVec2::splat(f64::MIN));
-    for sh in &s.shapes {
+    for sh in s.profile() {
         let (a, b) = sh.bounds();
         lo = lo.min(a);
         hi = hi.max(b);
@@ -1386,16 +1725,56 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 // Ghosts and frame building
 // ---------------------------------------------------------------------------
 
-fn update_ghosts(app: &mut App) {
+fn update_ghosts(app: &mut App, shift: bool, picks: bool, erase: bool) {
+    // Picking a surface for the Pixel mode: the patch that would open.
+    if app.ui.surface_pick {
+        app.ghosts.brush.clear();
+        app.ghosts.paint.clear();
+        match app.hover.filter(|p| p.obj.is_some() && app.ui.pointer.is_some()) {
+            Some(p) => {
+                let o = app.doc.get(p.obj.unwrap()).unwrap();
+                let up = app.camera.up();
+                let key = hash_of((o.id, o.vol.rev, o.offset, p.hit.cell, p.hit.normal, p.hit.plane, 11u8));
+                let (vol, off) = (&o.vol, o.offset);
+                let patch = crate::patch::Patch::at_pick(o, &p, up);
+                app.ghosts.fill.update_faces(key, || {
+                    let Some(pa) = patch else { return Vec::new() };
+                    let mut out = Vec::new();
+                    for y in 0..pa.size[1] {
+                        for x in 0..pa.size[0] {
+                            if !pa.paintable(vol, x, y) {
+                                continue;
+                            }
+                            match (pa.kind, pa.dir()) {
+                                (crate::patch::Kind::Planes, _) => {
+                                    let k = pa.plane(x, y);
+                                    out.push((k.pos + off, k.axis as usize * 2, true));
+                                }
+                                (_, dir) => {
+                                    if let Some(c) = pa.face_cell(vol, x, y) {
+                                        out.push((c + off, dir.unwrap_or(0), false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                });
+            }
+            None => app.ghosts.fill.clear(),
+        }
+        return;
+    }
     // Brush footprint for Build / Plane while hovering.
-    let brush_preview = matches!(app.drag, Drag::None) && matches!(app.tool, Tool::Build | Tool::Plane) && app.ui.pointer.is_some();
+    let brush_preview = !picks && matches!(app.drag, Drag::None) && matches!(app.tool, Tool::Build | Tool::Plane) && app.ui.pointer.is_some();
     match (brush_preview, app.hover) {
         (true, Some(p)) => {
             let brush = app.brush;
             if app.tool == Tool::Build {
-                let c = p.hit.place_cell();
+                // Ctrl: the voxels a click would erase.
+                let c = if erase { p.hit.cell } else { p.hit.place_cell() };
                 let axis = axis_of(p.hit.normal);
-                app.ghosts.brush.update(hash_of((1u8, c, axis, brush.size, brush.shape, brush.mirror)), |v| {
+                app.ghosts.brush.update(hash_of((1u8, c, axis, brush.size, brush.shape, brush.mirror, erase)), |v| {
                     for q in tools::mirrored(&brush, &tools::footprint(&brush, c, axis)) {
                         v.set(q, crate::voxel::rgb(255, 255, 255));
                     }
@@ -1422,7 +1801,7 @@ fn update_ghosts(app: &mut App) {
         _ => app.ghosts.brush.clear(),
     }
     // Bucket preview: the region a click would recolour.
-    let fill_preview = app.tool == Tool::Fill && matches!(app.drag, Drag::None) && app.ui.pointer.is_some();
+    let fill_preview = !picks && app.tool == Tool::Fill && matches!(app.drag, Drag::None) && app.ui.pointer.is_some();
     match (fill_preview, app.hover) {
         (true, Some(p)) if p.obj.is_some() => {
             let o = app.doc.get(p.obj.unwrap()).unwrap();
@@ -1452,7 +1831,7 @@ fn update_ghosts(app: &mut App) {
         _ => app.ghosts.fill.clear(),
     }
     // Paint: the faces the brush would recolour.
-    let paint_preview = app.tool == Tool::Paint && matches!(app.drag, Drag::None) && app.ui.pointer.is_some();
+    let paint_preview = !picks && app.tool == Tool::Paint && matches!(app.drag, Drag::None) && app.ui.pointer.is_some();
     match (paint_preview, app.hover.filter(|p| p.obj.is_some())) {
         (true, Some(p)) => {
             let id = p.obj.unwrap();
@@ -1460,8 +1839,36 @@ fn update_ghosts(app: &mut App) {
                 let (vol, off) = (&o.vol, o.offset);
                 let brush = app.brush;
                 let faces_mode = app.paint_faces;
-                let key = hash_of((9u8, id, vol.rev, off, p.hit.cell, p.hit.normal, p.hit.plane, brush.size, brush.shape, brush.mirror, faces_mode));
-                app.ghosts.paint.update_faces(key, || paint_faces_preview(vol, off, &p, &brush, faces_mode));
+                // Shift: the whole straight line a click would paint.
+                let line = if shift { paint_line_start(app).zip(app.ui.pointer) } else { None };
+                match line {
+                    Some((a, b)) => {
+                        let key = hash_of((10u8, id, vol.rev, off, [a.x as i32, a.y as i32, b.x as i32, b.y as i32], brush.size, brush.shape, brush.mirror, faces_mode));
+                        // Same sampling as the stroke (every 3 points along the line).
+                        let n = (a.distance(b) / 3.0).ceil().max(1.0) as usize;
+                        let rays: Vec<Ray> = (0..=n).map(|i| app.ray_at(a + (b - a) * (i as f32 / n as f32))).collect();
+                        let doc = app.doc.clone();
+                        // `o` above is this object, so it's there.
+                        let (vol, off) = doc.get(id).map(|o| (&o.vol, o.offset)).expect("object under the pointer");
+                        app.ghosts.paint.update_faces(key, || {
+                            let mut seen = std::collections::HashSet::new();
+                            let mut out = Vec::new();
+                            for r in &rays {
+                                let Some(q) = pick_in(&doc, r).filter(|q| q.obj == Some(id)) else { continue };
+                                for f in paint_faces_preview(vol, off, &q, &brush, faces_mode) {
+                                    if seen.insert(f) {
+                                        out.push(f);
+                                    }
+                                }
+                            }
+                            out
+                        });
+                    }
+                    None => {
+                        let key = hash_of((9u8, id, vol.rev, off, p.hit.cell, p.hit.normal, p.hit.plane, brush.size, brush.shape, brush.mirror, faces_mode));
+                        app.ghosts.paint.update_faces(key, || paint_faces_preview(vol, off, &p, &brush, faces_mode));
+                    }
+                }
             }
         }
         _ => app.ghosts.paint.clear(),
@@ -1521,9 +1928,9 @@ fn update_ghosts(app: &mut App) {
     // Extrusion preview.
     let sk = (app.tool == Tool::Extrude).then(|| app.sketch.active.and_then(|id| app.doc.sketch(id)).cloned()).flatten();
     match sk {
-        Some(sk) if !sk.shapes.is_empty() => {
+        Some(sk) if sk.has_profile() => {
             let ex = app.extrude;
-            let key = hash_of((format!("{:?}", sk.shapes), sk.plane, ex.depth, ex.depth2, ex.sides as u8, ex.mode as u8));
+            let key = hash_of((format!("{:?}", sk.shapes), &sk.construction, sk.plane, ex.depth, ex.depth2, ex.sides as u8, ex.mode as u8));
             app.ghosts.extrude.update(key, |v| {
                 crate::sketch::apply(v, IVec3::ZERO, &sk, &crate::sketch::Extrude { mode: if ex.mode == crate::sketch::ExtrudeMode::Plane { ex.mode } else { crate::sketch::ExtrudeMode::Add }, ..ex }, crate::voxel::rgb(255, 255, 255));
             });
@@ -1534,6 +1941,29 @@ fn update_ghosts(app: &mut App) {
 
 fn draw_key(obj: u64, chunk: IVec3) -> u64 {
     hash_of((obj, chunk.x, chunk.y, chunk.z))
+}
+
+/// The model in a small view (the Pixel mode's 3D preview), seen with
+/// the mode's own camera. No input; meshes are brought up to date.
+pub fn show_preview(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let live: Vec<u64> = app.doc.objects.iter().map(|o| o.id).collect();
+    app.meshes.retain_objects(&live);
+    let mut meshed = 0;
+    for o in &app.doc.objects {
+        meshed += app.meshes.sync(o.id, &o.vol);
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let size_px = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
+    let keep = (app.camera, app.viewport_rect, app.hover);
+    app.camera = app.pixel.preview_cam;
+    app.viewport_rect = rect;
+    app.hover = None;
+    let frame = build_frame(app, size_px);
+    (app.camera, app.viewport_rect, app.hover) = keep;
+    ui.painter().with_clip_rect(rect).add(eframe::egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback { frame: Arc::new(frame) }));
+    if meshed > 0 {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn build_frame(app: &App, size_px: [u32; 2]) -> SceneFrame {
@@ -1563,7 +1993,9 @@ fn build_frame(app: &App, size_px: [u32; 2]) -> SceneFrame {
     let col = crate::render::linear(app.primary.to_color32(1.0));
     // The ghost shader converts from sRGB, so pass the colour as a tint on white.
     ghosts.extend(app.ghosts.brush.items(1, [col[0], col[1], col[2], 0.55]));
-    ghosts.extend(app.ghosts.fill.items(3, [col[0], col[1], col[2], 0.7]));
+    // Picking a surface for the Pixel mode: highlight, not paint.
+    let fill = if app.ui.surface_pick { [0.2, 0.55, 1.0, 0.55] } else { [col[0], col[1], col[2], 0.7] };
+    ghosts.extend(app.ghosts.fill.items(3, fill));
     ghosts.extend(app.ghosts.selection.items(4, [0.2, 0.55, 1.0, 0.65]));
     ghosts.extend(app.ghosts.layer.items(5, [1.0, 1.0, 1.0, 0.45]));
     ghosts.extend(app.ghosts.paint.items(6, [col[0], col[1], col[2], 0.9]));
@@ -1705,12 +2137,15 @@ fn overlay_lines(app: &App, lines: &mut Vec<Line>, top: &mut Vec<Line>, ppp: f32
             let hovered = active && app.sketch.hover.is_some_and(|h| h.0 == si);
             // Fully constrained shapes turn green.
             let defined = active && app.sketch.dof.as_ref().is_some_and(|(_, d)| d.defined.get(si).copied().unwrap_or(false));
-            let c = if defined { DEFINED } else { c };
+            // Construction shapes: dashed, in blue (green when defined).
+            let construction = s.is_construction(si);
+            let c = if defined { DEFINED } else if construction { CONSTRUCTION } else { c };
             let (col, w) = if selected { (Color32::WHITE, 2.6) } else if hovered { (Color32::from_rgb(0xFF, 0xD8, 0x80), 2.4) } else { (c, 2.0) };
-            for i in 0..pts.len() {
-                let (a, b) = (s.plane.to_world(pts[i]) + lift, s.plane.to_world(pts[(i + 1) % pts.len()]) + lift);
+            let segs = if construction { dashed(&pts, 0.9, 0.6) } else { (0..pts.len()).map(|i| (pts[i], pts[(i + 1) % pts.len()])).collect() };
+            for (a, b) in segs {
+                let (a, b) = (s.plane.to_world(a) + lift, s.plane.to_world(b) + lift);
                 if active {
-                    top.push(Line::new(a, b, col, w * ppp));
+                    top.push(Line::new(a, b, col, w * ppp * if construction { 0.8 } else { 1.0 }));
                 } else {
                     lines.push(Line::new(a, b, c, 1.5 * ppp));
                 }
@@ -1725,11 +2160,42 @@ fn overlay_lines(app: &App, lines: &mut Vec<Line>, top: &mut Vec<Line>, ppp: f32
                     hot.extend(c.elems().into_iter().map(|e| (e, Color32::WHITE)));
                 }
             }
+            hot.extend(app.sketch.hover_elem.filter(|e| !app.sketch.elems.contains(e)).map(|e| (e, HOVER_ELEM)));
+            // The sketch's axes through its origin.
+            let (lo, hi) = s.shapes.iter().map(|sh| sh.bounds()).fold((DVec2::splat(-16.0), DVec2::splat(16.0)), |(l, h), (a, b)| (l.min(a), h.max(b)));
+            let reach = (hi - lo).max_element() * 0.6 + 8.0;
+            let axis_line = |k: usize| -> (Vec3, Vec3) {
+                let d = if k == 0 { DVec2::X } else { DVec2::Y };
+                let from = if k == 0 { DVec2::new(lo.x.min(0.0) - reach * 0.3, 0.0) } else { DVec2::new(0.0, lo.y.min(0.0) - reach * 0.3) };
+                let to = from + d * ((if k == 0 { hi.x.max(0.0) - from.x } else { hi.y.max(0.0) - from.y }) + reach * 0.3);
+                (s.plane.to_world(from) + lift * 0.5, s.plane.to_world(to) + lift * 0.5)
+            };
+            let (ua, va) = s.plane.axes();
+            for (k, world) in [(0usize, ua), (1, va)] {
+                let (a, b) = axis_line(k);
+                top.push(Line::new(a, b, crate::axes::color(world).gamma_multiply(0.55), 1.2 * ppp));
+            }
             for (e, col) in hot {
-                if let crate::constraints::Elem::Edge(r) = e {
-                    if let Some((a, b)) = s.shapes.get(r.shape).and_then(|sh| crate::constraints::edge_points(sh, r.edge)) {
-                        top.push(Line::new(s.plane.to_world(a) + lift * 2.0, s.plane.to_world(b) + lift * 2.0, col, 4.0 * ppp));
+                use crate::constraints::{Elem, ORIGIN};
+                match e {
+                    Elem::Edge(r) if r.shape == ORIGIN => {
+                        let (a, b) = axis_line(r.edge);
+                        top.push(Line::new(a + lift, b + lift, col, 3.0 * ppp));
                     }
+                    Elem::Edge(r) => {
+                        if let Some((a, b)) = s.shapes.get(r.shape).and_then(|sh| crate::constraints::edge_points(sh, r.edge)) {
+                            top.push(Line::new(s.plane.to_world(a) + lift * 2.0, s.plane.to_world(b) + lift * 2.0, col, 4.0 * ppp));
+                        }
+                    }
+                    Elem::Curve(i) => {
+                        if let Some(sh @ Shape::Circle { .. }) = s.shapes.get(i) {
+                            let pts = sh.outline();
+                            for k in 0..pts.len() {
+                                top.push(Line::new(s.plane.to_world(pts[k]) + lift * 2.0, s.plane.to_world(pts[(k + 1) % pts.len()]) + lift * 2.0, col, 4.0 * ppp));
+                            }
+                        }
+                    }
+                    Elem::Point(_) => {}
                 }
             }
         }
@@ -1777,6 +2243,8 @@ fn overlay_lines(app: &App, lines: &mut Vec<Line>, top: &mut Vec<Line>, ppp: f32
 
 /// Fully constrained sketch geometry.
 pub const DEFINED: Color32 = Color32::from_rgb(0x7C, 0xE0, 0x8C);
+/// The point / edge / circle under the pointer.
+pub const HOVER_ELEM: Color32 = Color32::from_rgb(0xFF, 0xE0, 0x70);
 /// Picked points and edges (constraint targets).
 pub const PICK: Color32 = Color32::from_rgb(0x4F, 0xA8, 0xFF);
 /// Constraint glyphs and dimensions.
@@ -1968,6 +2436,14 @@ fn overlay_2d(app: &mut App, ui: &Ui, rect: Rect) {
             label(tip, if back { text } else { format!("{} {text}", ex.mode.label()) });
         }
     }
+    // Shift with Paint: the straight line a click would paint.
+    if app.tool == Tool::Paint && matches!(app.drag, Drag::None) && ui.input(|i| i.modifiers.shift && !i.modifiers.alt) {
+        if let (Some(a), Some(b)) = (paint_line_start(app), app.ui.pointer) {
+            let col = app.primary.to_color32(1.0);
+            painter.line_segment([a, b], Stroke::new(1.0, col.gamma_multiply(0.5)));
+            painter.circle_filled(a, 3.0, col);
+        }
+    }
     // Brush cell readout while building.
     if let (Drag::Stroke(s), Some(p)) = (&app.drag, pointer) {
         if s.changed > 0 && app.tool == Tool::Build {
@@ -2041,6 +2517,23 @@ pub fn paint_glyph(p: &egui::Painter, r: Rect, kind: crate::constraints::Kind, c
             p.line_segment([c + vec2(-s * 0.6, s * 0.55), c + vec2(s * 0.6, s * 0.55)], st);
             p.line_segment([c + vec2(0.0, s * 0.55), c + vec2(0.0, -s * 0.65)], st);
         }
+        Kind::Tangent => {
+            p.circle_stroke(c + vec2(0.0, s * 0.15), s * 0.45, st);
+            p.line_segment([c + vec2(-s * 0.8, -s * 0.3), c + vec2(s * 0.8, -s * 0.3)], st);
+        }
+        Kind::Symmetric => {
+            p.line_segment([c + vec2(0.0, -s * 0.8), c + vec2(0.0, s * 0.8)], Stroke::new(st.width * 0.7, col));
+            for sx in [-1.0, 1.0] {
+                let tip = c + vec2(sx * s * 0.8, 0.0);
+                p.line_segment([c + vec2(sx * s * 0.2, 0.0), tip], st);
+                p.line_segment([tip, tip + vec2(-sx * s * 0.3, -s * 0.3)], st);
+                p.line_segment([tip, tip + vec2(-sx * s * 0.3, s * 0.3)], st);
+            }
+        }
+        Kind::Collinear => {
+            p.line_segment([c + vec2(-s * 0.85, s * 0.45), c + vec2(-s * 0.1, 0.0)], st);
+            p.line_segment([c + vec2(s * 0.1, -s * 0.12), c + vec2(s * 0.85, -s * 0.57)], st);
+        }
         Kind::Midpoint => {
             p.line_segment([c + vec2(-s * 0.7, s * 0.3), c + vec2(s * 0.7, s * 0.3)], st);
             p.add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -s * 0.45), c + vec2(s * 0.35, s * 0.15), c + vec2(-s * 0.35, s * 0.15)], col, Stroke::NONE));
@@ -2058,7 +2551,7 @@ fn constraint_overlay(app: &mut App, ui: &Ui, rect: Rect) {
     let painter = ui.painter_at(rect);
     let plane = sk.plane;
     let proj = |p: DVec2| app.project(plane.to_world(p));
-    let pos = |r: cs::PointRef| sk.shapes.get(r.shape).and_then(|s| cs::point(s, r.pt));
+    let pos = |r: cs::PointRef| cs::point_at(&sk.shapes, r);
     let mut glyphs: Vec<(usize, Rect)> = Vec::new();
     // Glyphs stack sideways when several share a spot.
     let mut stack: HashMap<(i32, i32), i32> = HashMap::new();
@@ -2075,11 +2568,52 @@ fn constraint_overlay(app: &mut App, ui: &Ui, rect: Rect) {
         let kind = c.kind();
         if kind == Kind::Dimension {
             // Dimension line: the measured points pushed out to one side.
-            let (a, b, text) = match *c {
+            let (path, text): (Vec<DVec2>, String) = match *c {
                 Constraint::Diameter { shape, d } => {
                     let Some(Shape::Circle { c: ctr, r }) = sk.shapes.get(shape) else { continue };
                     let dir = DVec2::new(1.0, 1.0).normalize();
-                    (*ctr - dir * *r, *ctr + dir * *r, format!("Ø {}", crate::sketch_ops::fmt_num(d)))
+                    (vec![*ctr - dir * *r, *ctr + dir * *r], format!("Ø {}", crate::sketch_ops::fmt_num(d)))
+                }
+                Constraint::LineDistance { p, e, d } => {
+                    // From the point straight to the line.
+                    let (Some(pp), Some((l0, l1))) = (pos(p), cs::edge_at(&sk.shapes, e)) else { continue };
+                    let dir = (l1 - l0).normalize_or_zero();
+                    let foot = l0 + dir * (pp - l0).dot(dir);
+                    // Extend the line to the foot when it falls outside.
+                    let t = (foot - l0).dot(dir);
+                    let len = (l1 - l0).length();
+                    if e.shape != cs::ORIGIN && (t < 0.0 || t > len) {
+                        let near = if t < 0.0 { l0 } else { l1 };
+                        if let (Some(a), Some(b)) = (proj(near), proj(foot)) {
+                            painter.line_segment([a, b], Stroke::new(1.0, col.gamma_multiply(0.45)));
+                        }
+                    }
+                    (vec![foot, pp], crate::sketch_ops::fmt_num(d.abs()))
+                }
+                Constraint::Angle { a, b, deg } => {
+                    let (Some((a0, a1)), Some((b0, b1))) = (cs::edge_at(&sk.shapes, a), cs::edge_at(&sk.shapes, b)) else { continue };
+                    let (da, db) = (a1 - a0, b1 - b0);
+                    let den = da.perp_dot(db);
+                    // Where the lines cross (else between the edges).
+                    let x = if den.abs() > 1e-9 { a0 + da * ((b0 - a0).perp_dot(db) / den) } else { (a0 + a1 + b0 + b1) * 0.25 };
+                    let Some((du, dv)) = plane_dirs(app, plane, x) else { continue };
+                    let unit = ((du.length() + dv.length()) * 0.5).max(1e-3) as f64;
+                    // Arms point from the crossing towards each edge.
+                    let arm = |p0: DVec2, p1: DVec2, d: DVec2| if ((p0 + p1) * 0.5 - x).dot(d) < 0.0 { -d } else { d };
+                    let (ua, ub) = (arm(a0, a1, da).normalize_or_zero(), arm(b0, b1, db).normalize_or_zero());
+                    let r = 36.0 / unit;
+                    let (t0, mut t1) = (ua.y.atan2(ua.x), ub.y.atan2(ub.x));
+                    while t1 - t0 > std::f64::consts::PI {
+                        t1 -= std::f64::consts::TAU;
+                    }
+                    while t1 - t0 < -std::f64::consts::PI {
+                        t1 += std::f64::consts::TAU;
+                    }
+                    let path = (0..=16).map(|k| {
+                        let t = t0 + (t1 - t0) * k as f64 / 16.0;
+                        x + DVec2::new(t.cos(), t.sin()) * r
+                    }).collect();
+                    (path, format!("{}°", crate::sketch_ops::fmt_num(deg.abs())))
                 }
                 Constraint::Distance { a, b, d } | Constraint::DistU { a, b, d } | Constraint::DistV { a, b, d } => {
                     let (Some(pa), Some(pb)) = (pos(a), pos(b)) else { continue };
@@ -2119,21 +2653,25 @@ fn constraint_overlay(app: &mut App, ui: &Ui, rect: Rect) {
                             painter.line_segment([p + d * 3.0, e + d * 4.0], Stroke::new(1.0, col.gamma_multiply(0.6)));
                         }
                     }
-                    (ea, eb, crate::sketch_ops::fmt_num(d.abs()))
+                    (vec![ea, eb], crate::sketch_ops::fmt_num(d.abs()))
                 }
                 _ => continue,
             };
-            let (Some(pa), Some(pb)) = (proj(a), proj(b)) else { continue };
-            painter.line_segment([pa, pb], Stroke::new(if hot { 1.8 } else { 1.2 }, col));
+            let Some(sp) = path.iter().map(|p| proj(*p)).collect::<Option<Vec<Pos2>>>() else { continue };
+            if sp.len() < 2 {
+                continue;
+            }
+            painter.add(egui::Shape::line(sp.clone(), Stroke::new(if hot { 1.8 } else { 1.2 }, col)));
             // Arrowheads.
-            let d = (pb - pa).normalized();
-            for (tip, dir) in [(pa, -d), (pb, d)] {
+            let (pa, pb) = (sp[0], sp[sp.len() - 1]);
+            for (tip, from) in [(pa, sp[1]), (pb, sp[sp.len() - 2])] {
+                let dir = (tip - from).normalized();
                 let n = dir.rot90();
                 painter.add(egui::Shape::convex_polygon(vec![tip, tip - dir * 7.0 + n * 3.0, tip - dir * 7.0 - n * 3.0], col, Stroke::NONE));
             }
-            let text = if hot { format!("{text} vox · {}", app.doc.fmt_len(c.value().unwrap_or(0.0))) } else { text };
+            let text = if hot && !c.is_angle() { format!("{text} vox · {}", app.doc.fmt_len(c.value().unwrap_or(0.0))) } else { text };
             let g = painter.layout_no_wrap(text, font.clone(), if app.sketch.con_sel == Some(ci) { Color32::BLACK } else { theme::TEXT });
-            let at = pa + (pb - pa) * 0.5;
+            let at = if sp.len() == 2 { pa + (pb - pa) * 0.5 } else { sp[sp.len() / 2] };
             let r = Rect::from_center_size(at, g.size() + vec2(10.0, 5.0));
             painter.rect_filled(r, 4.0, if app.sketch.con_sel == Some(ci) { Color32::WHITE } else { Color32::from_rgba_unmultiplied(0x14, 0x22, 0x30, 235) });
             painter.rect_stroke(r, 4.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
@@ -2147,7 +2685,18 @@ fn constraint_overlay(app: &mut App, ui: &Ui, rect: Rect) {
         for e in c.elems() {
             match e {
                 Elem::Point(p) => anchors.extend(pos(p)),
-                Elem::Edge(r) => anchors.extend(sk.shapes.get(r.shape).and_then(|s| cs::edge_points(s, r.edge)).map(|(a, b)| (a + b) * 0.5)),
+                Elem::Edge(r) if r.shape == cs::ORIGIN => {
+                    // Beside the point on the axis rather than at the origin.
+                    if let Some(q) = c.elems().iter().find_map(|e| if let Elem::Point(p) = e { pos(*p) } else { None }) {
+                        anchors.push(if r.edge == 0 { DVec2::new(q.x, 0.0) } else { DVec2::new(0.0, q.y) });
+                    }
+                }
+                Elem::Edge(r) => anchors.extend(cs::edge_at(&sk.shapes, r).map(|(a, b)| (a + b) * 0.5)),
+                Elem::Curve(i) => {
+                    if let Some(Shape::Circle { c, r }) = sk.shapes.get(i) {
+                        anchors.push(*c + DVec2::new(0.0, *r));
+                    }
+                }
             }
         }
         match *c {
@@ -2158,14 +2707,25 @@ fn constraint_overlay(app: &mut App, ui: &Ui, rect: Rect) {
                     anchors = vec![(anchors[0] + anchors[1]) * 0.5];
                 }
             }
-            Constraint::Midpoint { .. } => anchors.truncate(1),
-            Constraint::EqualRadius { a, b } => {
-                for i in [a, b] {
-                    if let Some(Shape::Circle { c, r }) = sk.shapes.get(i) {
-                        anchors.push(*c + DVec2::new(0.0, *r));
-                    }
+            // One chip where the point meets the line / circle.
+            Constraint::Midpoint { .. } | Constraint::PointOnLine { .. } | Constraint::PointOnCircle { .. } => anchors.truncate(1),
+            Constraint::TangentLine { e, c: ci2 } => {
+                // At the touching point.
+                if let (Some((l0, l1)), Some(Shape::Circle { c, .. })) = (cs::edge_at(&sk.shapes, e), sk.shapes.get(ci2)) {
+                    let dir = (l1 - l0).normalize_or_zero();
+                    anchors = vec![l0 + dir * (*c - l0).dot(dir)];
                 }
             }
+            Constraint::TangentCircles { a, b, .. } => {
+                if let (Some(Shape::Circle { c: ca, r: ra }), Some(Shape::Circle { c: cb, .. })) = (sk.shapes.get(a), sk.shapes.get(b)) {
+                    let mut d = (*cb - *ca).normalize_or_zero();
+                    if d == DVec2::ZERO {
+                        d = DVec2::X;
+                    }
+                    anchors = vec![*ca + d * *ra];
+                }
+            }
+            Constraint::Symmetric { .. } => anchors.truncate(2),
             _ => {}
         }
         let along = match *c {
@@ -2180,6 +2740,32 @@ fn constraint_overlay(app: &mut App, ui: &Ui, rect: Rect) {
             paint_glyph(&painter, r.shrink(2.0), kind, col, along);
             glyphs.push((ci, r));
         }
+    }
+    // The origin.
+    if let Some(o) = proj(DVec2::ZERO) {
+        let hot = app.sketch.hover_elem == Some(Elem::Point(cs::PointRef { shape: cs::ORIGIN, pt: cs::Pt::Center }));
+        painter.circle(o, if hot { 6.0 } else { 4.5 }, if hot { HOVER_ELEM } else { Color32::from_rgb(0xFF, 0xB0, 0x20) }, Stroke::new(1.5, Color32::from_black_alpha(200)));
+    }
+    // Every point of the sketch, small (they can all be picked); the
+    // hovered one big.
+    if app.tool == Tool::SketchSelect || app.sketch.snap_to.is_some() {
+        for (i, s) in sk.shapes.iter().enumerate() {
+            for pt in cs::shape_points(s) {
+                let Some(q) = cs::point(s, pt).and_then(|q| proj(q)) else { continue };
+                let hot = app.sketch.hover_elem == Some(Elem::Point(cs::PointRef { shape: i, pt }));
+                if hot {
+                    painter.circle(q, 6.0, HOVER_ELEM, Stroke::new(1.5, Color32::from_black_alpha(200)));
+                } else {
+                    painter.circle_filled(q, 2.2, Color32::from_white_alpha(170));
+                }
+            }
+        }
+    }
+    // The drawing cursor's snap: a coincident / on-line marker.
+    if let (Some(e), Some(c)) = (app.sketch.snap_to, app.sketch.cursor.and_then(|c| proj(c))) {
+        let r = Rect::from_center_size(c + vec2(16.0, 14.0), vec2(16.0, 16.0));
+        painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(0x14, 0x22, 0x30, 235));
+        paint_glyph(&painter, r.shrink(2.0), if matches!(e, Elem::Point(_)) { Kind::Coincident } else { Kind::Tangent }, HOVER_ELEM, None);
     }
     // Picked points, and the points of the hovered / selected constraint.
     let mut pts: Vec<(DVec2, Color32)> = app.sketch.elems.iter().filter_map(|e| if let Elem::Point(p) = e { pos(*p).map(|q| (q, PICK)) } else { None }).collect();
@@ -2206,11 +2792,12 @@ fn dimension_editor(app: &mut App, ui: &Ui) {
     };
     let mut close = false;
     let mut apply = false;
+    let angle = app.active_sketch().and_then(|s| s.constraints.get(ci)).is_some_and(|c| c.is_angle());
     egui::Area::new(egui::Id::new("dim_edit")).order(egui::Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(r.center()).show(ui.ctx(), |ui| {
         egui::Frame::new().fill(theme::BG_INPUT).stroke(Stroke::new(1.0, theme::ACCENT)).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(64.0).font(FontId::proportional(theme::FONT_MD)));
-                ui.label(egui::RichText::new("vox · m · cm").size(10.0).color(theme::TEXT_FAINT));
+                ui.label(egui::RichText::new(if angle { "degrees" } else { "vox · m · cm" }).size(10.0).color(theme::TEXT_FAINT));
                 if first {
                     resp.request_focus();
                     // Select everything so typing replaces the value.
@@ -2235,18 +2822,85 @@ fn dimension_editor(app: &mut App, ui: &Ui) {
         });
     });
     if apply {
-        match app.parse_length(&text) {
+        let v = if angle { crate::ui::widgets::eval_expr(&text.replace('°', "").replace(',', ".")) } else { app.parse_length(&text) };
+        match v {
             Some(v) => {
                 app.set_dimension(ci, v);
             }
-            None => app.notify("Type a number: voxels, or with m / cm / mm"),
+            None if angle => app.notify("Type an angle in degrees; + − × / work (90, 180/3)"),
+            None => app.notify("Type a length: voxels, or with m / cm / mm; + − × / and brackets work (1m/3, 2m + 10cm)"),
         }
     }
     app.sketch.dim_edit = if close { None } else { Some((ci, text, false)) };
 }
 
+/// The banner while picking a surface for the Pixel mode.
+/// While flying: the keys and the speed.
+fn fly_hint(app: &App, ui: &Ui, rect: Rect) {
+    let painter = ui.painter_at(rect);
+    let text = format!("Flying · {:.1} m/s   W A S D move · Q / E down, up · Shift faster · Alt slower · scroll: speed", app.settings.fly_speed);
+    let g = painter.layout_no_wrap(text, FontId::proportional(theme::FONT_SM), theme::TEXT);
+    let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 24.0), g.size() + vec2(20.0, 10.0));
+    painter.rect_filled(r, 6.0, Color32::from_black_alpha(190));
+    painter.galley(r.min + vec2(10.0, 5.0), g, theme::TEXT);
+}
+
+fn surface_pick_banner(app: &mut App, ui: &Ui, rect: Rect) {
+    let painter = ui.painter_at(rect);
+    let text = "Click a flat surface or plane to paint it as pixels";
+    let font = FontId::proportional(theme::FONT_MD);
+    let g = painter.layout_no_wrap(text.into(), font, theme::TEXT);
+    let pad = vec2(12.0, 7.0);
+    let cancel_w = 64.0;
+    let row = g.size().y + pad.y * 2.0;
+    // Second row: a whole side of the object at once (a projection).
+    let sides = [4usize, 5, 1, 0, 2, 3].map(|d| (d, crate::patch::side_name(d)));
+    let btn_w = 54.0;
+    let label = "or paint a whole side:";
+    let lg = painter.layout_no_wrap(label.into(), FontId::proportional(theme::FONT_SM), theme::TEXT_DIM);
+    let w = (g.size().x + pad.x * 2.0 + 20.0 + cancel_w).max(lg.size().x + pad.x * 2.0 + 8.0 + sides.len() as f32 * (btn_w + 4.0));
+    let size = vec2(w, row + 30.0);
+    let r = Rect::from_center_size(pos2(rect.center().x, rect.top() + 18.0 + size.y / 2.0), size);
+    painter.rect_filled(r, 8.0, Color32::from_black_alpha(215));
+    painter.rect_stroke(r, 8.0, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+    let top = Rect::from_min_size(r.min, vec2(r.width(), row));
+    painter.text(top.left_center() + vec2(pad.x + 7.0, 0.0), egui::Align2::CENTER_CENTER, egui_phosphor::regular::CHECKERBOARD, FontId::proportional(14.0), theme::ACCENT);
+    painter.galley(top.left_center() + vec2(pad.x + 20.0, -g.size().y / 2.0), g, theme::TEXT);
+    let cr = Rect::from_min_size(pos2(r.right() - cancel_w - 6.0, r.top() + 5.0), vec2(cancel_w, row - 10.0));
+    let resp = ui.interact(cr, ui.id().with("surface_pick_cancel"), Sense::click());
+    painter.rect_filled(cr, 5.0, if resp.hovered() { theme::BG_ACTIVE } else { theme::BG_HOVER });
+    painter.text(cr.center(), egui::Align2::CENTER_CENTER, "Cancel  Esc", FontId::proportional(theme::FONT_SM), theme::TEXT_DIM);
+    if resp.clicked() {
+        app.ui.surface_pick = false;
+    }
+    let y = r.top() + row + 12.0;
+    painter.galley(pos2(r.left() + pad.x, y - lg.size().y / 2.0), lg.clone(), theme::TEXT_DIM);
+    let mut x = r.left() + pad.x + lg.size().x + 8.0;
+    let target = app.active_id().or_else(|| (app.doc.objects.len() == 1).then(|| app.doc.objects[0].id));
+    for (dir, name) in sides {
+        let br = Rect::from_min_size(pos2(x, y - 11.0), vec2(btn_w, 22.0));
+        x += btn_w + 4.0;
+        let resp = ui.interact(br, ui.id().with(("surface_pick_side", dir)), Sense::click());
+        painter.rect_filled(br, 5.0, if resp.hovered() { theme::BG_ACTIVE } else { theme::BG_HOVER });
+        painter.text(br.center(), egui::Align2::CENTER_CENTER, name, FontId::proportional(theme::FONT_SM), if target.is_some() { theme::TEXT } else { theme::TEXT_FAINT });
+        let resp = resp.on_hover_text(match target {
+            Some(_) => format!("Paint the selected object seen from the {} as one image: each pixel lands on the first face seen from there", name.to_lowercase()),
+            None => "Select an object first".into(),
+        });
+        if resp.clicked() {
+            if let Some(id) = target {
+                app.enter_projection(id, dir);
+            }
+        }
+    }
+}
+
 fn cursor_icon(app: &App, ui: &Ui, resp: &egui::Response) {
     if !resp.hovered() && matches!(app.drag, Drag::None) {
+        return;
+    }
+    if app.ui.surface_pick && matches!(app.drag, Drag::None) {
+        ui.ctx().set_cursor_icon(if app.hover.is_some_and(|p| p.obj.is_some()) { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default });
         return;
     }
     let c = match (&app.drag, app.tool) {

@@ -174,7 +174,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 fn shortcuts(ui: &mut Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let cats = [Category::File, Category::Edit, Category::Object, Category::Sketch, Category::View, Category::Tools, Category::Help];
+        let cats = [Category::File, Category::Edit, Category::Object, Category::Sketch, Category::View, Category::Tools, Category::Pixel, Category::Help];
         for cat in cats {
             let cmds: Vec<Cmd> = Cmd::all().into_iter().filter(|c| c.meta().category == cat && !c.meta().keys.is_empty()).collect();
             if cmds.is_empty() {
@@ -192,7 +192,7 @@ fn shortcuts(ui: &mut Ui) {
             });
         }
         ui.add_space(6.0);
-        ui.label(RichText::new(format!("Also: middle drag orbits (right drag too, away from voxels) · right-click on voxels erases with Build and Plane · right-click on empty space opens the menu · Shift+middle drag pans · Space+drag pans · scroll zooms · arrows nudge the object (Shift: one meter) · Page Up/Down move it vertically · {}-click picks a colour · Esc finishes a sketch · Enter applies an extrude", crate::commands::ALT_NAME)).size(theme::FONT_SM).color(TEXT_DIM));
+        ui.label(RichText::new(format!("Also: middle drag orbits · hold the right button to fly (look around, W A S D / Q E move, Shift faster, scroll sets the speed; Preferences can make it orbit) · Ctrl+click erases with Build and Plane · right-click without dragging opens the menu · Shift+middle drag pans · Space+drag pans · scroll zooms · arrows nudge the object (Shift: one meter) · Page Up/Down move it vertically · {}-click picks a colour · Esc finishes a sketch · Enter applies an extrude", crate::commands::ALT_NAME)).size(theme::FONT_SM).color(TEXT_DIM));
     });
 }
 
@@ -215,6 +215,17 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
         widgets::prop_row(ui, "Undo steps", |ui| {
             widgets::segmented(ui, &mut s.undo_limit, &[(30, "30"), (60, "60"), (120, "120"), (300, "300")]);
         });
+        widgets::prop_row(ui, "Right drag", |ui| {
+            widgets::segmented_tips(
+                ui,
+                &mut s.right_drag_fly,
+                &[
+                    (true, "Fly", "Godot style: hold the right button to look around, W A S D / Q E to move, scroll for speed. Ctrl+click erases with Build and Plane"),
+                    (false, "Orbit", "The right button orbits away from voxels, and erases over them with Build and Plane"),
+                ],
+                0.0,
+            );
+        });
         widgets::prop_row(ui, "Backup", |ui| {
             widgets::tip(ui.checkbox(&mut s.keep_backup, "Keep the previous version"), "Saving keeps the file it replaces as NAME.mvox~ next to it", None);
         });
@@ -223,6 +234,12 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                 widgets::tip(ui.checkbox(&mut s.check_updates, "Update automatically"), "On start, download a newer release from GitHub and install it for the next start", None);
             });
         }
+        widgets::prop_row(ui, "Aseprite", |ui| {
+            let found = crate::aseprite::find("").map(|p| p.display().to_string());
+            let hint = found.clone().unwrap_or_else(|| "Path to the aseprite executable".into());
+            let r = ui.add(egui::TextEdit::singleline(&mut s.aseprite_path).hint_text(hint).desired_width(f32::INFINITY));
+            widgets::tip(r, "Used by Edit in Aseprite (right-click a plane or a flat surface). Empty finds it on PATH or in the usual install folders", None);
+        });
         ui.add_space(4.0);
         ui.label(RichText::new("Panel sizes, tabs, colours, view toggles and the brush are remembered between sessions.").size(theme::FONT_SM).color(theme::TEXT_FAINT));
         action = footer(ui, &["Reset Layout"], &[], "Done");
@@ -235,7 +252,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
             // Workspace back to defaults; preferences stay.
             let d = crate::settings::Settings::default();
             let keep = app.settings.clone();
-            let s = crate::settings::Settings { ui_scale: keep.ui_scale, autosave_secs: keep.autosave_secs, keep_backup: keep.keep_backup, undo_limit: keep.undo_limit, ..d };
+            let s = crate::settings::Settings { ui_scale: keep.ui_scale, autosave_secs: keep.autosave_secs, keep_backup: keep.keep_backup, undo_limit: keep.undo_limit, aseprite_path: keep.aseprite_path, ..d };
             app.apply_settings(s, ctx);
             // The studio dock remembers its width in egui's panel state.
             ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(egui::Id::new("studio")));

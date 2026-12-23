@@ -202,6 +202,27 @@ pub struct Document {
     pub palette: Vec<Rgba>,
     pub next_id: u64,
     pub reference: Reference,
+    /// Pixel mode layer stacks (the model holds their flattened result).
+    pub pixel: Vec<crate::pixel::Stack>,
+    /// The Pixel mode tabs open when saved (filled in just before saving).
+    pub pixel_tabs: PixelTabs,
+}
+
+/// Which stacks were open as Pixel mode tabs, the one shown, and whether
+/// the Pixel mode was on.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PixelTabs {
+    pub tabs: Vec<u64>,
+    pub active: Option<u64>,
+    pub open: bool,
+    /// Each tab's editor pane (side by side), their widths and the tab
+    /// each shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widths: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<u64>,
 }
 
 impl Document {
@@ -209,7 +230,7 @@ impl Document {
         let vpm = vpm.clamp(1, 1024);
         // The reference stands 1.5 m to the left of the origin.
         let reference = Reference { pos: [-(vpm as i32 * 3 / 2), 0, 0], ..Default::default() };
-        let mut d = Document { vpm, objects: Vec::new(), sketches: Vec::new(), palette: DEFAULT_PALETTE.iter().filter_map(|h| Rgba::from_hex(h)).collect(), next_id: 1, reference };
+        let mut d = Document { vpm, objects: Vec::new(), sketches: Vec::new(), palette: DEFAULT_PALETTE.iter().filter_map(|h| Rgba::from_hex(h)).collect(), next_id: 1, reference, pixel: Vec::new(), pixel_tabs: PixelTabs::default() };
         let id = d.alloc_id();
         d.objects.push(Object::new(id, "Object 1"));
         d

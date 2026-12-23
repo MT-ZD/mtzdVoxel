@@ -6,13 +6,16 @@ use egui::{Color32, Id, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use egui_phosphor::regular as icon;
 
 use crate::app::{App, Tool};
-use crate::document::Rgba;
 use crate::sketch::ExtrudeMode;
 use crate::tools::BrushShape;
 use crate::ui::theme::{self, TEXT_DIM, TEXT_FAINT};
 use crate::ui::widgets::{self, Num};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
+    if app.mode == crate::pixel::Mode::Pixel {
+        pixel_options(app, ui);
+        return;
+    }
     tool_options(app, ui);
     ui.add_space(8.0);
     document_settings(app, ui);
@@ -54,6 +57,7 @@ fn tool_options(app: &mut App, ui: &mut Ui) {
         Tool::Fill => {
             paint_target(app, ui);
             small(ui, if app.paint_faces { "Recolours the connected faces of one colour on the side you click." } else { "Recolours the connected voxels of one colour (or planes on one grid line)." });
+            pixel_callout(app, ui);
             colour_row(app, ui);
         }
         Tool::BuildUp => {
@@ -97,56 +101,143 @@ fn tool_options(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// The always-open colour section: primary / secondary chips (X swaps),
-/// the picker for the primary colour and the document palette.
-fn colour_row(app: &mut App, ui: &mut Ui) {
+/// Pixel mode: the tool's options, colours, and the patch.
+fn pixel_options(app: &mut App, ui: &mut Ui) {
+    let t = app.pixel.tool;
+    heading_tip(ui, t.icon(), t.name(), t.hint());
+    use crate::pixel::{Ink, Tool as P};
+    if t.has_size() {
+        widgets::prop_row(ui, "Size", |ui| {
+            widgets::segmented_tips(ui, &mut app.pixel.size, &[(1, "1", ""), (2, "2", ""), (3, "3", ""), (4, "4", ""), (6, "6", ""), (8, "8", "")], 0.0);
+        });
+        widgets::prop_row(ui, "Tip", |ui| {
+            widgets::segmented_tips(ui, &mut app.pixel.round, &[(false, icon::SQUARE, "Square tip"), (true, icon::CIRCLE, "Round tip")], 0.0);
+            if matches!(t, P::Pencil | P::Eraser) {
+                ui.add_space(8.0);
+                widgets::tip(ui.checkbox(&mut app.pixel.pixel_perfect, "Pixel perfect"), "Size 1 strokes drop the inner corner of each L-shaped step, for clean one-pixel lines", None);
+            }
+        });
+    }
+    if t.has_fill() {
+        widgets::prop_row(ui, "Style", |ui| {
+            widgets::segmented(ui, &mut app.pixel.filled, &[(false, "Outline"), (true, "Filled")]);
+        });
+    }
+    if matches!(t, P::Pencil | P::Line | P::Rect | P::Ellipse | P::Fill) {
+        widgets::prop_row(ui, "Ink", |ui| {
+            widgets::segmented_tips(
+                ui,
+                &mut app.pixel.ink,
+                &[
+                    (Ink::Simple, Ink::Simple.label(), "Opaque colours replace the pixels; translucent ones blend over them"),
+                    (Ink::LockAlpha, Ink::LockAlpha.label(), "Only recolours pixels that aren't transparent, and keeps their transparency"),
+                    (Ink::Shading, Ink::Shading.label(), "Steps each pixel along the palette: left button forward, right button back. Shift+click swatches to pick the ramp"),
+                ],
+                0.0,
+            );
+        });
+    }
+    if t == P::Fill || t == P::Wand {
+        widgets::prop_row(ui, "Region", |ui| {
+            widgets::segmented(ui, &mut app.pixel.contiguous, &[(true, "Contiguous"), (false, "Every match")]);
+        });
+        widgets::prop_row(ui, "Sample", |ui| {
+            widgets::segmented(ui, &mut app.pixel.fill_all, &[(false, "Layer"), (true, "All layers")]);
+        });
+    }
+    if t == P::Picker {
+        widgets::prop_row(ui, "Sample", |ui| {
+            widgets::segmented(ui, &mut app.pixel.pick_layer, &[(false, "All layers"), (true, "Layer")]);
+        });
+    }
+    if t.selects() {
+        let before = app.settings.pixel_rotsprite;
+        widgets::prop_row(ui, "Turning", |ui| {
+            widgets::segmented_tips(
+                ui,
+                &mut app.settings.pixel_rotsprite,
+                &[
+                    (false, "Fast", "Nearest neighbour: quick, but edges get jagged"),
+                    (true, "RotSprite", "Smooth pixel-art rotation: enlarges with Scale2x first so lines stay clean"),
+                ],
+                0.0,
+            );
+        });
+        if before != app.settings.pixel_rotsprite {
+            crate::ui::pixel_canvas::set_smooth(app, app.settings.pixel_rotsprite);
+        }
+        small(ui, "Shift adds, Alt subtracts, both intersect · handles scale and turn · right-click for flip, rotate and more");
+    }
+    colour_row(app, ui);
+    let Some(s) = app.pixel_stack() else { return };
+    let (patch, n) = (s.patch, s.layers.len());
+    let name = app.doc.get(patch.obj).map(|o| o.name.clone()).unwrap_or_default();
+    widgets::section_icon(ui, "pixel_patch", icon::CHECKERBOARD, "Patch", |_| {}, |ui| {
+        let r = ui.add(egui::Label::new(RichText::new(format!("{name} · {} · {} × {} px · {n} layer{}", patch.describe(), patch.size[0], patch.size[1], if n == 1 { "" } else { "s" })).size(theme::FONT_SM).color(TEXT_DIM)).wrap());
+        r.on_hover_text(match patch.kind {
+            crate::patch::Kind::Faces { .. } | crate::patch::Kind::Project { .. } => "Transparent pixels show the voxels' own colours; dark cells have no face to paint.",
+            crate::patch::Kind::Planes => "Transparent pixels remove planes; painting anywhere adds them.",
+        });
+    });
+}
+
+/// Tool heading whose hint shows on hover (the status bar has it too).
+fn heading_tip(ui: &mut Ui, glyph: &str, title: &str, tip: &str) {
     ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(glyph).size(14.0).color(theme::ACCENT));
+        ui.label(RichText::new(title).size(theme::FONT_LG).strong()).on_hover_text(tip);
+    });
+    ui.add_space(4.0);
+}
+
+/// The colours: primary / secondary chips (X swaps) and the eyedropper,
+/// then the palette, the document's colours and the picker as sections.
+fn colour_row(app: &mut App, ui: &mut Ui) {
+    ui.add_space(8.0);
     let flash = ((app.now - app.ui.swap_flash) / 0.6).clamp(0.0, 1.0) as f32;
     if flash < 1.0 {
         ui.ctx().request_repaint();
     }
-    // Chips share what the swap and eyedropper buttons leave.
-    let room = (ui.available_width() - 18.0 - 30.0 - 3.0 * ui.spacing().item_spacing.x).max(120.0);
-    let (wp, ws) = ((room * 0.54).min(112.0).floor(), (room * 0.46).min(96.0).floor());
     ui.horizontal(|ui| {
-        let chip = |ui: &mut Ui, c: Rgba, label: &str, big: bool| {
-            let (r, resp) = ui.allocate_exact_size(vec2(if big { wp } else { ws }, 30.0), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(r, 5.0, theme::BG_INPUT);
-            if flash < 1.0 {
-                p.rect_stroke(r, 5.0, Stroke::new(2.0, theme::ACCENT.gamma_multiply(1.0 - flash)), egui::StrokeKind::Inside);
-            }
-            let sw = Rect::from_min_size(r.min + vec2(5.0, 5.0), vec2(20.0, 20.0));
-            p.rect_filled(sw, 4.0, c.to_color32(1.0));
-            p.rect_stroke(sw, 4.0, Stroke::new(1.0, Color32::from_black_alpha(140)), egui::StrokeKind::Inside);
-            p.text(sw.right_center() + vec2(7.0, -6.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(10.0), TEXT_DIM);
-            p.text(sw.right_center() + vec2(7.0, 6.0), egui::Align2::LEFT_CENTER, c.to_hex(), egui::FontId::proportional(theme::FONT_SM), if big { theme::TEXT } else { TEXT_DIM });
-            resp
-        };
-        chip(ui, app.primary, "PRIMARY", true);
-        let sw = widgets::tip(widgets::mini_icon(ui, icon::ARROWS_LEFT_RIGHT, TEXT_DIM), "Swap colours", Some("X"));
-        let r = chip(ui, app.secondary, "SECONDARY", false);
-        if sw.clicked() || widgets::tip(r, "Use the secondary colour", Some("X")).clicked() {
+        // Aseprite-style overlapping squares: the primary in front.
+        let (r, resp) = ui.allocate_exact_size(vec2(44.0, 36.0), Sense::click());
+        let fg = Rect::from_min_size(r.min, vec2(26.0, 26.0));
+        let bg = Rect::from_min_size(r.min + vec2(14.0, 10.0), vec2(26.0, 26.0));
+        let p = ui.painter();
+        for (rect, c) in [(bg, app.secondary), (fg, app.primary)] {
+            crate::color::checkerboard(&p.with_clip_rect(rect), rect, 6.0);
+            p.rect_filled(rect, 4.0, c.to_color32(1.0));
+            p.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_black_alpha(200)), egui::StrokeKind::Outside);
+            p.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
+        }
+        if flash < 1.0 {
+            p.rect_stroke(r.expand(2.0), 6.0, Stroke::new(2.0, theme::ACCENT.gamma_multiply(1.0 - flash)), egui::StrokeKind::Inside);
+        }
+        let on_bg = resp.interact_pointer_pos().is_some_and(|q| !fg.contains(q));
+        if widgets::tip(resp, "Primary (front) and secondary colour: click the secondary to swap", Some("X")).clicked() && on_bg {
             let ctx = ui.ctx().clone();
             app.run_cmd(crate::commands::Cmd::SwapColors, &ctx);
         }
-        eyedropper_button(app, ui);
-    });
-    ui.add_space(6.0);
-    crate::color::color_picker(ui, &mut app.primary, Id::new("props_primary_picker"));
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        let mut pick = None;
-        for c in &app.doc.palette {
-            let r = crate::color::swatch(ui, *c, vec2(18.0, 18.0), *c == app.primary);
-            if widgets::tip(r, &c.to_hex(), None).clicked() {
-                pick = Some(*c);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(2.0);
+            ui.label(RichText::new(app.primary.to_hex()).size(theme::FONT_SM).color(theme::TEXT));
+            ui.label(RichText::new(app.secondary.to_hex()).size(theme::FONT_SM).color(TEXT_FAINT));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            eyedropper_button(app, ui);
+            if widgets::tip(widgets::mini_icon(ui, icon::ARROWS_LEFT_RIGHT, TEXT_DIM), "Swap colours", Some("X")).clicked() {
+                let ctx = ui.ctx().clone();
+                app.run_cmd(crate::commands::Cmd::SwapColors, &ctx);
             }
-        }
-        if let Some(c) = pick {
-            app.primary = c;
-        }
+        });
+    });
+    ui.add_space(8.0);
+    crate::ui::swatches::palette_section(app, ui);
+    crate::ui::swatches::document_section(app, ui);
+    widgets::section_icon(ui, "colour_picker", icon::EYEDROPPER_SAMPLE, "Colour picker", |_| {}, |ui| {
+        crate::color::color_picker(ui, &mut app.primary, Id::new("props_primary_picker"));
     });
 }
 
@@ -281,6 +372,19 @@ fn transform_rows(app: &mut App, ui: &mut Ui) {
                     let ctx = ui.ctx().clone();
                     app.run_cmd(cmd, &ctx);
                 }
+            }
+        });
+    }
+    // Objects: stand them on the floor, centred on the origin.
+    if !app.select_voxels {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(64.0, 22.0), Sense::hover());
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "PLACE", egui::FontId::proportional(10.5), TEXT_DIM);
+            let cmd = Cmd::DropToGround;
+            let b = egui::Button::new(format!("{}  Centre on floor", icon::ALIGN_BOTTOM)).min_size(vec2(140.0, 22.0));
+            let tip = if app.selected.len() > 1 { "Stand the selected objects on the floor, centred on the origin (they move together)" } else { "Stand the object on the floor, centred on the origin" };
+            if widgets::tip(ui.add_enabled(cmd.enabled(app), b), tip, cmd.shortcut_text().as_deref()).clicked() {
+                app.drop_to_ground();
             }
         });
     }
@@ -429,7 +533,11 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
         }
     });
     if app.tool == Tool::Build {
-        small(ui, "Strokes follow the surface as it was when you pressed, so they never pile up toward you. Right-click or right-drag on voxels erases.");
+        small(ui, if app.settings.right_drag_fly {
+            "Strokes follow the surface as it was when you pressed, so they never pile up toward you. Ctrl+click or Ctrl+drag erases."
+        } else {
+            "Strokes follow the surface as it was when you pressed, so they never pile up toward you. Right-click or right-drag on voxels erases."
+        });
     }
     if app.tool == Tool::Erase {
         small(ui, "A stroke removes the surface under the pointer as it was when you pressed; holding still never digs deeper. Click again to go further.");
@@ -441,9 +549,33 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
         }
         small(ui, "How far from a voxel face a new plane sits (0 = flat on it, covering the face). Planes have no thickness and export double-sided.");
     }
+    if app.tool == Tool::Paint {
+        pixel_callout(app, ui);
+    }
     if app.tool != Tool::Erase {
         colour_row(app, ui);
     }
+}
+
+/// Points the colour tools at the Pixel mode.
+fn pixel_callout(app: &mut App, ui: &mut Ui) {
+    ui.add_space(6.0);
+    egui::Frame::new().fill(theme::ACCENT.gamma_multiply(0.12)).stroke(Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.35))).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::CHECKERBOARD).size(16.0).color(theme::ACCENT));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new("Detailed painting?").size(theme::FONT_MD).strong());
+                small(ui, "Open a surface as a flat pixel canvas with layers, shapes and pixel tools.");
+            });
+        });
+        ui.add_space(2.0);
+        let r = ui.add(egui::Button::new(format!("{}  Paint as Pixels", icon::CURSOR_CLICK)).min_size(vec2(ui.available_width(), 24.0)));
+        if widgets::tip(r, "Then click a surface", Some("Shift+Tab over it")).clicked() {
+            app.start_surface_pick();
+        }
+    });
 }
 
 fn sketch_options(app: &mut App, ui: &mut Ui) {
@@ -466,6 +598,12 @@ fn sketch_options(app: &mut App, ui: &mut Ui) {
             app.sketch.snap = s;
         }
     });
+    if matches!(app.tool, Tool::SketchRect | Tool::SketchCircle | Tool::SketchPolygon) {
+        widgets::prop_row(ui, "Draw", |ui| {
+            widgets::segmented(ui, &mut app.sketch.construction, &[(false, "Profile"), (true, "Construction")]);
+        });
+        small(ui, "Construction shapes are dashed guides for constraints and dimensions; they're never extruded. K switches.");
+    }
     if app.tool == Tool::SketchSelect {
         shape_editor(app, ui);
         ui.add_space(6.0);
@@ -505,10 +643,28 @@ fn shape_editor(app: &mut App, ui: &mut Ui) {
     let Some(sk) = app.sketch.active.and_then(|id| app.doc.sketch(id)).cloned() else { return };
     let sel: Vec<usize> = app.sketch.selected.iter().copied().filter(|i| *i < sk.shapes.len()).collect();
     if sel.is_empty() {
-        small(ui, &format!("Click a shape to select it; Shift adds. Drag shapes or their handles; {}+A selects all.", crate::commands::CTRL_NAME));
+        small(ui, &format!("Click a point, line or circle to pick it, inside a shape to select it; Shift adds. Drag to move; {}+A selects all.", crate::commands::CTRL_NAME));
         return;
     }
     ui.add_space(4.0);
+    // Profile or construction (dashed guides, never extruded).
+    let all = sel.iter().all(|i| sk.is_construction(*i));
+    let any = sel.iter().any(|i| sk.is_construction(*i));
+    widgets::prop_row(ui, "Use as", |ui| {
+        let mut c = all;
+        let changed = widgets::segmented(ui, &mut c, &[(false, "Profile"), (true, "Construction")]);
+        if changed {
+            app.checkpoint(if c { "Construction" } else { "Not Construction" });
+            if let Some(s) = app.doc.sketch_mut(sk.id) {
+                for i in &sel {
+                    s.set_construction(*i, c);
+                }
+            }
+        }
+        if any && !all {
+            ui.label(RichText::new("mixed").size(theme::FONT_SM).color(TEXT_FAINT));
+        }
+    });
     // Fields use the display axes (Z up): their names, signs and order.
     let (u, v) = sk.plane.axes();
     let (nu, nv) = (crate::axes::name(u), crate::axes::name(v));
@@ -644,33 +800,36 @@ fn constraints_section(app: &mut App, ui: &mut Ui) {
         });
     });
     let available = Picked { shapes: &sk.shapes, elems: &app.sketch.elems, selected: &app.sketch.selected }.available();
-    let kinds = [Kind::Dimension, Kind::Coincident, Kind::Concentric, Kind::Align, Kind::Lock, Kind::Equal, Kind::Parallel, Kind::Perpendicular, Kind::Midpoint];
+    let kinds = [Kind::Dimension, Kind::Coincident, Kind::Tangent, Kind::Symmetric, Kind::Align, Kind::Lock, Kind::Equal, Kind::Parallel, Kind::Perpendicular, Kind::Collinear, Kind::Midpoint, Kind::Concentric];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for k in kinds {
-            let on = available.contains(&k);
-            let (r, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), if on { Sense::click() } else { Sense::hover() });
+            // Bright: applies to the picks now. Every tile works: without
+            // fitting picks it starts the tool (pick, it applies).
+            let fits = available.contains(&k);
+            let active = app.sketch.con_tool == Some(k);
+            let (r, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
             let p = ui.painter();
-            p.rect_filled(r, 6.0, if on && resp.hovered() { theme::BG_HOVER } else { theme::BG_INPUT });
-            if on {
-                p.rect_stroke(r, 6.0, Stroke::new(1.0, crate::viewport::CONSTRAINT.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+            p.rect_filled(r, 6.0, if active { theme::ACCENT.gamma_multiply(0.35) } else if resp.hovered() { theme::BG_HOVER } else { theme::BG_INPUT });
+            if fits || active {
+                p.rect_stroke(r, 6.0, Stroke::new(1.0, if active { theme::ACCENT } else { crate::viewport::CONSTRAINT.gamma_multiply(0.6) }), egui::StrokeKind::Inside);
             }
-            let col = if on { crate::viewport::CONSTRAINT } else { Color32::from_gray(0x55) };
+            let col = if fits || active { crate::viewport::CONSTRAINT } else { Color32::from_gray(0x8A) };
             crate::viewport::paint_glyph(p, Rect::from_center_size(r.center() - vec2(0.0, 3.0), vec2(20.0, 20.0)), k, col, None);
             if let Some(key) = k.key() {
-                p.text(r.right_bottom() - vec2(4.0, 2.0), egui::Align2::RIGHT_BOTTOM, key, egui::FontId::proportional(9.0), if on { TEXT_DIM } else { Color32::from_gray(0x50) });
+                p.text(r.right_bottom() - vec2(4.0, 2.0), egui::Align2::RIGHT_BOTTOM, key, egui::FontId::proportional(9.0), TEXT_DIM);
             }
-            let why = if on { "" } else { " (not for this selection)" };
-            if widgets::tip(resp, &format!("{}{why}", k.name()), k.key()).clicked() {
-                app.add_constraint(k);
+            let what = if fits { "applies to the picks".to_string() } else { format!("pick {}", k.prompt()) };
+            if widgets::tip(resp, &format!("{} — {what}", k.name()), k.key()).clicked() {
+                app.constraint_command(k);
             }
         }
     });
     let picks = app.sketch.elems.len();
-    small(ui, &if picks > 0 {
-        format!("{picks} picked. Shift-click more handles, then choose a constraint.")
-    } else {
-        "Click a corner, centre or edge handle to pick it (Shift adds); with nothing picked, constraints apply to the selected shapes. Double-click a dimension to type a value.".to_string()
+    small(ui, &match app.sketch.con_tool {
+        Some(k) => format!("{}: pick {}. Enter applies, Esc ends.", k.name(), k.prompt()),
+        None if picks > 0 => format!("{picks} picked. Shift-click more points, lines or circles, then choose a constraint."),
+        None => "Click any point, line or circle to pick it (Shift adds more), the sketch's origin and axes too. Or choose a constraint first and pick. Double-click a dimension to type a value.".to_string(),
     });
     if sk.constraints.is_empty() {
         return;
@@ -704,7 +863,7 @@ fn constraints_section(app: &mut App, ui: &mut Ui) {
                     cycle = Some(i);
                 }
                 if let Some(mut val) = c.value() {
-                    let r = ui.add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1e6).max_decimals(3).suffix(" vox"));
+                    let r = ui.add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=if c.is_angle() { 360.0 } else { 1e6 }).max_decimals(3).suffix(if c.is_angle() { "°" } else { " vox" }));
                     if r.changed() {
                         set = Some((i, val));
                     }

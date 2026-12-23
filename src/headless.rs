@@ -23,6 +23,7 @@
 //! key NAME [ctrl] [shift] [alt] | type TEXT
 //! shot out.png | dump | voxels   (state / every voxel and painted face)
 //! paintfaces on|off | axis plane auto|x|y|z | axis sketch x|y|z (same as the keys)
+//! editsketch [ID]          enter sketch mode on a sketch (default: the first)
 //! ```
 
 use glam::IVec3;
@@ -414,6 +415,12 @@ impl Session {
                 self.frames(2);
             }
             "dump" => self.dump(),
+            // Enter sketch mode on a sketch (by id, else the first).
+            "editsketch" => {
+                let id = nums.first().map(|n| *n as u64).or(self.app.doc.sketches.first().map(|s| s.id)).ok_or("no sketch")?;
+                self.app.edit_sketch(id);
+                self.frame(Vec::new());
+            }
             // Every voxel (world cell) and painted face: small scenes only.
             "voxels" => {
                 for o in &self.app.doc.objects {

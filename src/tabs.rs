@@ -88,6 +88,7 @@ impl App {
     /// Drop in-progress interactions tied to the active document.
     fn reset_transient(&mut self) {
         self.drag = Drag::None;
+        self.leave_pixel_document();
         self.renaming = None;
         self.ui.ctx_menu = None;
         self.ui.cam_anim = None;
@@ -126,11 +127,14 @@ impl App {
         if i == self.tab || i >= self.tabs.len() {
             return;
         }
+        // Each document keeps its Pixel mode tabs.
+        self.store_pixel_tabs();
         self.reset_transient();
         let mut t = std::mem::take(&mut self.tabs[i]);
         self.swap_doc(&mut t);
         self.tabs[self.tab] = t;
         self.tab = i;
+        self.restore_pixel_tabs();
     }
 
     pub fn next_tab(&mut self, step: isize) {

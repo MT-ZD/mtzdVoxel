@@ -131,6 +131,11 @@ those settings before, tick **mtzdVoxel** under
 
 ## Features
 
+### Finding your way
+
+- **Two modes**, switched in the toolbar (or Shift+Tab): **Model** builds and shapes voxels in 3D, **Pixel** paints flat surfaces as 2D images with layers.
+- **Tools column** with each tool's name and key, grouped (Select, Voxels, Colour, Shapes, View in Model; Draw, Shapes, Fill & select in Pixel). The arrows at the bottom fold it to icons only.
+
 ### Scale and orientation
 
 - Voxels per meter per document (welcome screen presets, the title-bar menu or Properties › Scale); lengths show in m / cm / mm.
@@ -139,7 +144,7 @@ those settings before, tick **mtzdVoxel** under
 
 ### Building
 
-- **Brushes:** Build, Erase, Paint and Plane with cube, sphere, cylinder and diamond tips, sizes 1–64 and X / Y / Z mirroring. Strokes follow the surface as it was when they started, so they never pile up toward the camera or dig in while you hold still. Right-click erases with Build and Plane.
+- **Brushes:** Build, Erase, Paint and Plane with cube, sphere, cylinder and diamond tips, sizes 1–64 and X / Y / Z mirroring. Strokes follow the surface as it was when they started, so they never pile up toward the camera or dig in while you hold still. Ctrl+click erases with Build and Plane.
 - **Build Up** (U): click a face and the flat patch of connected faces of the same colour grows by a layer, each column in its face's colour. Drag outward for more layers or inward to dig; right-click removes a layer. Hovering previews the layer.
 - **Planes:** zero-thickness, voxel-sized squares on grid lines, facing the clicked face or a fixed X / Y / Z direction. A plane laid flat on a voxel face replaces that face. They render and export double-sided.
 - **Objects:** several voxel objects per document, merged, hidden, locked, flipped, rotated, hollowed or centred on the origin.
@@ -147,16 +152,24 @@ those settings before, tick **mtzdVoxel** under
 ### Sketches and constraints
 
 - **Sketch mode:** pick a sketch tool, click where the sketch starts and press X, Y or Z for its plane. The tool column and keys switch to the sketch: V edit shapes, R / C / P rectangle, circle, polygon, E extrude, F look at it, Esc back out.
-- **Drawing, CAD style:** click to start a rectangle or circle, then click again to place it, or type its size first (width, Tab, height; or the diameter) in voxels, `m`, `cm` or `mm` and press Enter. Typed sizes become dimensions. Dragging it out in one motion works too; polygons take a click per corner.
+- **Drawing, CAD style:** click to start a rectangle or circle, then click again to place it, or type its size first (width, Tab, height; or the diameter) in voxels, `m`, `cm` or `mm` and press Enter. Typed sizes become dimensions. Dragging it out in one motion works too; polygons take a click per corner. The cursor snaps to nearby points, lines, circles and the sketch's origin and axes (a marker shows it), and what it snapped to stays attached as a constraint, as in Fusion 360; hold Ctrl to place freely.
 - Shapes have CAD handles (corners, edges, centres, radius, vertices; dragging an edge's middle adds a corner) and numeric fields named after the world axes. Overlapping profiles cut holes.
-- **Constraints:** click handles to pick points and edges, then D dimension (lengths, distances, rectangle sizes, diameters), A align, O coincident or concentric, L lock, = equal, M midpoint, plus parallel and perpendicular. Type a dimension's value in voxels, `m`, `cm` or `mm`, or double-click it later. Dragging and typing go through the solver; the degrees of freedom left show in Properties and fully constrained shapes turn green.
+- **Picking:** every point, line and circle of every shape is pickable (they light up under the pointer), and so are the sketch's origin and two axes. Click one to pick it, Shift-click to add more from any shape; click inside a shape to select the whole shape. Dragging a point, line or circle moves it through the solver.
+- **Constraints:** with fitting picks, a key applies it at once; with none, the key (or a Properties tile) starts that constraint as a tool: a banner says what to pick, it applies as soon as the picks are complete and stays active for the next one until Esc (Enter applies when the picks could still grow, like a line that might become an angle). O coincident works on two points, a point and a line (point on line), a point and a circle, or two circles (concentric); T tangent (line and circle, two circles); S symmetric (two points about a line); D dimension (a line's length, a circle's diameter, two points, a point's distance from a line, the gap between parallel lines, or the angle between two lines); A align, L lock, = equal (lines or circles), M midpoint, plus parallel, perpendicular and collinear. The first picks move onto the last, and shapes move whole when they can rather than being stretched. Type a dimension's value in voxels, `m`, `cm` or `mm` (angles in degrees), or double-click it later. Sizes and dimensions take arithmetic, each number with its own unit (`144/3`, `1m/3`, `2m + 10cm`). Dragging and typing go through the solver; the degrees of freedom left show in Properties and fully constrained shapes turn green.
+- **Construction shapes:** K (in sketch mode), Sketch › Construction, the right-click menu or Properties › Use as turns the selected shapes into construction geometry: dashed blue guides you can constrain and dimension against, which are never extruded. With nothing selected, K switches whether new shapes are drawn as construction (also Properties › Draw while a drawing tool is active).
 - **Extrude:** drag the arrow or type a depth, then Add, Cut, Paint, Plane (fill the profile with planes) or Walls (planes along the outline).
 
 ### Painting
 
-- Paint whole voxels or single faces; the brush previews its colour on the model before you click.
+- Paint whole voxels or single faces; the brush previews its colour on the model before you click. Shift+click paints a straight line from where the last stroke ended, with a preview while Shift is held.
 - Fill (K) recolours the connected area of one colour, with a preview of what it will change.
-- The colour picker stays open next to primary and secondary chips (X swaps them), with an eyedropper button (I) and the document palette. Alt+click picks a colour with any colour tool.
+- **Pixel mode** (the Model | Pixel switch in the toolbar, Paint as Pixels in the Tools column, Shift+Tab over a surface, or right-click it › Edit in Pixel Mode; with nothing open yet you click the surface to paint, highlighted as you hover): the flat patch (connected faces on one side, or connected planes) becomes a 2D pixel canvas, turned to match the camera, with a live 3D preview in the corner and an optional pixel grid (Ctrl+', off by default). Open several surfaces at once: each opens in its own tab above the canvas, keeping its zoom and view. Drag a tab to the right or left side of the canvas to split the view and edit two or more surfaces side by side (drop it in the middle of another pane, or on its tabs, to move it there; drag the line between panes to resize them). The pane you last clicked is the one you edit; the others update live as you paint, and scrolling over one zooms it. Tools: pencil (B), eraser (E), line (L), rectangle (U), ellipse (O), fill (G), eyedropper (I) and select-and-move (M), with square or round brushes, pixel-perfect strokes, mirroring, Shift for straight lines, squares and 45° steps, right button for the secondary colour and Alt to pick. Inks, as in Aseprite: Simple (translucent colours blend), Lock Alpha (only recolours what's already painted) and Shading (steps pixels along the palette, or the selected palette range; right button steps back). Fill can be contiguous or take every match, sampling the layer or all layers. **Layers** with visibility, opacity, reorder, merge down and flatten are saved in the `.mvox`. The model always holds the flattened result, so export is unaffected; changing the model there another way (adding voxels, painting in 3D, Aseprite) flattens that patch's layers. On faces, transparent pixels show the voxels' own colours (drawn faded over a checkerboard, so transparency is always visible; the toolbar turns them off), cells with no face to paint are hatched; on planes transparent pixels remove planes and painting adds them. Cells with no face can't be painted. In Pixel mode the menus become File · Edit · Select · Layer · View · Help, and right-clicking with the Select tool opens the same selection items. Open Pixel tabs and how they're split are saved in the `.mvox` and reopen with it.
+- **Projection painting:** paint a whole side of an object as one image (View › Paint Whole Side, the Tools column, right-click a face › Paint Whole … Side, or the side buttons when picking a surface). Each pixel lands on the first face seen from that side, across steps, holes and separate parts; deeper faces are shaded on the canvas so the shape reads. Like any tab it has layers, and it's saved with the document.
+- **Selections and transforms**, as in Aseprite: Select (M) drags a rectangle, Lasso (Q) draws around pixels, Magic Wand (W) takes a colour (connected or everywhere, from the layer or all layers). Shift adds to the selection, Alt subtracts, both intersect; Ctrl+Shift+I inverts. The selection stays visible with every tool and limits drawing and fills to it; the selection tools show handles on it. Drag inside to move the pixels (Ctrl drags a copy, Shift keeps to one axis), drag a handle to scale them (Shift keeps the proportions, Alt scales from the centre) or just outside a corner to turn them (Shift snaps to 15°; RotSprite keeps pixel-art lines clean, or Fast for plain nearest neighbour, in Properties); arrows nudge (Shift: 8 px). Moved, pasted or transformed pixels float until Enter or a click elsewhere applies them; Esc puts everything back as it was, Delete removes them. While floating they're shown whole, past the canvas edge and over cells with no face (faintly hatched, as those pixels won't stay), and every scale or turn resamples the original pixels, so nothing degrades. Edit has Cut / Copy / Paste (Ctrl+X / C / V, across tabs; a paste lands where it was copied from if that's in view, otherwise in the middle of the view), Clear (Del), Flip (Shift+H / Shift+V), Rotate (90° Alt+R, Alt+Shift+R the other way, 180°), Shift (roll with wrap-around) and Transform (Ctrl+T: float the selection, or the whole layer, for handles). Select has Select All (Ctrl+A), Deselect (Ctrl+D) and Reselect (Ctrl+Shift+D); Layer has New (Ctrl+Shift+N), Duplicate (Ctrl+J), Delete, Merge Down (Ctrl+E) and Flatten.
+- **Recolouring**, as in Aseprite (Edit menu or right-click): Replace Colour (Shift+R; click the canvas to pick the colour to replace, right-click for the new one, with a tolerance), Invert Colours (Ctrl+I, per channel), Adjustments › Brightness / Contrast, Hue / Saturation (Ctrl+U, with Colorize) and Posterize, and FX › Outline (outside or inside, plus or square), Despeckle (median) and Snap to Palette. Each opens a small window and shows the result live on the canvas and the model while you change it; it only touches the selection (or the whole active layer with none). Enter or OK keeps it as one undo step, Esc or Cancel puts the layer back; settings are remembered.
+- **Edit in Aseprite:** right-click a plane or a flat surface and choose Edit in Aseprite. The connected patch opens as an image, one pixel per cell, as seen from where you clicked and turned to match the camera (to the nearest 90°), and every save in Aseprite updates the model live (one undo step per save). Transparent pixels remove planes or reset painted faces; painting outside a patch of planes adds planes, which is handy for cut-outs like leaves. Aseprite is found on PATH, in Steam or in the usual install folders, or set its path in Preferences. The status bar shows live links; click there to stop them.
+- Colours: primary and secondary chips (X swaps them) with an eyedropper button (I), the document palette, and the colour picker. Alt+click picks a colour with any colour tool.
+- **Palette**, Aseprite style: left-click a swatch for the primary colour, right-click for the secondary (both are marked on their swatches), Shift+click to select a range, drag to reorder; add the primary colour, replace or remove entries; Shift+[ and Shift+] step through it. The menu has presets (PICO-8, DawnBringer 16, Sweetie 16, Endesga 32), loading GIMP `.gpl`, Lospec `.hex`, JASC `.pal` or an image's colours, saving `.gpl` / `.hex`, sorting by hue, lightness or saturation, and removing duplicates. **Document colours** below it lists every colour the model uses, most used first, and its + adds the missing ones to the palette. Palette edits are undoable and saved with the document.
 
 ### Selecting and moving
 
@@ -165,10 +178,12 @@ those settings before, tick **mtzdVoxel** under
 - **R** rotates it in 90° steps by circling the mouse (X / Y / Z pick the axis, or type degrees). Shift+R, Alt+R and Ctrl+Shift+R turn a quarter about Z, X and Y; Properties also flips.
 - **The gizmo** on the selection does the same with a drag: arrows for an axis, squares for a plane, the centre for free movement, rings to turn.
 - Shift+D duplicates selected voxels and moves the copy. Painted faces travel with their voxels, and undo restores the selection too.
+- **Centre on floor** (Properties › Place with the Select tool, Object › Centre on Origin & Floor, the toolbar, or Shift+D with objects selected) stands the object on the ground, centred on the origin, which is where game engines put its pivot. Several selected objects move together and keep their arrangement.
 
 ### Viewing
 
-- Perspective or orthographic, view presets on the axis gizmo, framing, and orbit / pan / zoom on the middle and right buttons with any tool.
+- Perspective or orthographic, view presets on the axis gizmo, framing, and orbit / pan / zoom on the middle button with any tool.
+- **Fly camera**, as in Godot: hold the right button and move the mouse to look around; W A S D move along the view, Q / E go down and up, Shift is faster and Alt slower, and the wheel sets the speed (shown at the bottom, remembered). A right-click without dragging still opens the menu. Preferences › Right drag switches back to orbiting (and right-click erasing with Build and Plane).
 - **X-ray** (Z) draws models see-through, for sketching or selecting behind faces.
 - **Quick tools pie** (Q): hold Q, flick toward a tool and let go, or tap Q and click one; 1–8 pick directly.
 - The status bar shows the triangles the current export settings would produce.
@@ -186,7 +201,9 @@ The addon in [`godot/addons/mtzd_voxel`](godot/addons/mtzd_voxel) imports
 documents into the project and they become scenes, re-imported every time
 you save them in mtzdVoxel. It can apply your own material or shader
 (filling in the texture atlas, or using vertex colours for triplanar shaders)
-and generate collision shapes. See [its README](godot/addons/mtzd_voxel/README.md).
+and generate collision shapes. Right-clicking a CSG shape in the scene tree
+turns the CSG result into a new `.mvox` to carry on modelling from, replacing
+the CSG nodes in the scene. See [its README](godot/addons/mtzd_voxel/README.md).
 
 ### Finding things
 
@@ -199,6 +216,7 @@ Build Up, and "see through" X-ray.
     mtzd-voxel [FILE …]                          open files (each in a tab)
     mtzd-voxel --new-window [FILE …]             don't hand the files to a running instance
     mtzd-voxel --export IN.mvox OUT.glb|OUT.gltf [OPTIONS]  convert to glTF without a window
+    mtzd-voxel --voxelize IN.obj OUT.mvox [--vpm N] [--name NAME]  fill a mesh with voxels
     mtzd-voxel --thumbnail IN|- OUT|- [SIZE]     PNG preview (CPU only)
     mtzd-voxel --install-desktop                 register launcher, icons, MIME type, thumbnailer
     mtzd-voxel --write-icons DIR                 write the hicolor icon set (packaging)

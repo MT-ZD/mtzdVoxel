@@ -5,7 +5,7 @@ as scenes, like Godot's built-in `.blend` import: the editor runs mtzdVoxel
 to convert the file to glTF and imports that. Saving the `.mvox` in mtzdVoxel
 re-imports it, so the game always has the latest model.
 
-Requires Godot 4.3 or newer and mtzdVoxel installed on the same machine.
+Requires Godot 4.4 or newer and mtzdVoxel installed on the same machine.
 
 ## Setup
 
@@ -37,7 +37,7 @@ Select a `.mvox` file and open the **Import** dock:
 | Material › Double Sided Material | project default | the same for planes (double-sided); else the above |
 | Material › Texture Parameter | auto | the shader's `sampler2D` that receives the atlas |
 | Material › Extract | on | save the material as an editable `.tres` next to the atlas (see below) |
-| Physics › Collision | None | Static Trimesh or Static Convex |
+| Physics › Collision | Static Box | None, Static Box, Static Trimesh or Static Convex |
 | Physics › Layer / Mask | 1 / 1 | collision layer and mask of the bodies |
 
 The usual scene import options (root type, materials extraction, the
@@ -97,7 +97,36 @@ re-imports every `.mvox` once on the next start.
 
 ### Collision
 
-**Static Trimesh** puts a `StaticBody3D` with an exact
+**Static Box** (the default) puts a `StaticBody3D` with a `BoxShape3D`
+around each mesh's bounding box under it: the cheapest shape, fine for
+props and furniture. **Static Trimesh** puts a `StaticBody3D` with an exact
 `ConcavePolygonShape3D` under every mesh: right for level geometry.
 **Static Convex** uses a simplified `ConvexPolygonShape3D` instead, which is
 cheaper and also works for moving objects, but fills in concave parts.
+
+## Starting a model from CSG
+
+Block a shape out with Godot's CSG nodes (boxes, cylinders, spheres, tori,
+polygons, meshes, combined in a `CSGCombiner3D` with union, subtraction and
+intersection), then right-click any of them in the **Scene** tree and choose
+**Convert to mtzdVoxel Model…** (also under **Project › Tools**). The whole
+CSG tree it belongs to is converted:
+
+- The CSG result is filled with voxels at the chosen voxels per metre (the
+  dialog shows the size it will come out at) and saved as a `.mvox`, by
+  default next to the scene and named after the node.
+- Every face takes the colour of the nearest CSG material facing the same
+  way: a `StandardMaterial3D`'s albedo colour (times its texture's average
+  colour), or a `Color` shader parameter called `albedo`, `albedo_color`,
+  `base_color`, `color` or `tint`. These colours also go to the front of the
+  model's palette.
+- **Replace the CSG node** swaps the CSG tree for an instance of the new
+  model in the same place, with the same name and transform, as one undo
+  step. If the CSG had **Use Collision** on, the model is imported with
+  Static Trimesh collision on the same layer and mask; otherwise without
+  collision.
+- **Open it in mtzdVoxel** carries on from there; every save re-imports the
+  model in the scene.
+
+Shapes thinner than a voxel disappear, so raise the voxels per metre for
+fine detail.

@@ -24,6 +24,20 @@ pub struct Settings {
     pub show_studio: bool,
     pub show_grid: bool,
     pub show_edges: bool,
+    /// Pixel mode: lines between pixels (when zoomed in far enough).
+    pub pixel_grid: bool,
+    /// The Tools column shows each tool's name and key (else icons only).
+    pub tool_labels: bool,
+    /// Pixel mode: the model's own colours show faded under transparent
+    /// pixels (else just the checkerboard).
+    pub pixel_underlay: bool,
+    /// Pixel mode: turn floating pixels with RotSprite (else nearest neighbour).
+    pub pixel_rotsprite: bool,
+    /// Right drag flies the camera (Godot style: look around, WASD / QE to
+    /// move); off: it orbits.
+    pub right_drag_fly: bool,
+    /// Fly speed (meters per second).
+    pub fly_speed: f32,
     // Tools.
     pub primary: Rgba,
     pub secondary: Rgba,
@@ -41,6 +55,8 @@ pub struct Settings {
     pub undo_limit: usize,
     /// Windows and macOS builds from CI: install newer releases on start.
     pub check_updates: bool,
+    /// Aseprite executable for Edit in Aseprite; empty finds it.
+    pub aseprite_path: String,
 }
 
 impl Default for Settings {
@@ -53,6 +69,12 @@ impl Default for Settings {
             show_studio: true,
             show_grid: true,
             show_edges: true,
+            pixel_grid: false,
+            tool_labels: true,
+            pixel_underlay: true,
+            pixel_rotsprite: true,
+            right_drag_fly: true,
+            fly_speed: 4.0,
             primary: Rgba::from_hex("ef7d57").unwrap(),
             secondary: Rgba::from_hex("94b0c2").unwrap(),
             brush: Default::default(),
@@ -62,6 +84,7 @@ impl Default for Settings {
             picker: Default::default(),
             undo_limit: 120,
             check_updates: true,
+            aseprite_path: String::new(),
         }
     }
 }
