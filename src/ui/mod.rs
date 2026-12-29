@@ -5,6 +5,7 @@
 pub mod context_menu;
 pub mod dialogs;
 pub mod export;
+pub mod turnaround;
 pub mod menubar;
 pub mod palette;
 pub mod pixel_canvas;
@@ -89,6 +90,7 @@ pub struct UiState {
     pub ctx_menu: Option<CtxMenu>,
     pub new_doc: NewDocState,
     pub export: export::ExportState,
+    pub turnaround: turnaround::TurnaroundState,
     pub prefs_open: bool,
     pub shortcuts_open: bool,
     pub about_open: bool,
@@ -136,6 +138,7 @@ impl Default for UiState {
             ctx_menu: None,
             new_doc: Default::default(),
             export: Default::default(),
+            turnaround: Default::default(),
             prefs_open: false,
             shortcuts_open: false,
             about_open: false,
@@ -278,6 +281,7 @@ impl App {
         dialogs::show(self, &ctx);
         welcome::show(self, &ctx);
         export::show(self, &ctx);
+        turnaround::show(self, &ctx);
         window::modal_overlay(self, &ctx);
         window::frame(ui);
         self.session_tick(&ctx);

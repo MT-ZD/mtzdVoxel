@@ -11,6 +11,10 @@ struct Globals {
     params: vec4<f32>,
     // x grid on, y grid height (voxel units), z camera distance, w unused.
     grid: vec4<f32>,
+    // Image-based lighting: 9 SH coefficients of the irradiance (rgb).
+    env: array<vec4<f32>, 9>,
+    // x IBL on, y exposure, z tone map.
+    light: vec4<f32>,
 };
 
 struct Draw {
@@ -78,7 +82,27 @@ fn vs_face(@builtin(vertex_index) vi: u32, @location(0) face: vec2<u32>) -> Face
     return o;
 }
 
+// Diffuse light from the environment for normal `n` (SH9, pre-scaled).
+fn env_light(n: vec3<f32>) -> vec3<f32> {
+    let e = g.env;
+    var c = e[0].rgb * 0.282095;
+    c += e[1].rgb * 0.488603 * n.y + e[2].rgb * 0.488603 * n.z + e[3].rgb * 0.488603 * n.x;
+    c += e[4].rgb * 1.092548 * n.x * n.y + e[5].rgb * 1.092548 * n.y * n.z;
+    c += e[6].rgb * 0.315392 * (3.0 * n.z * n.z - 1.0);
+    c += e[7].rgb * 1.092548 * n.x * n.z + e[8].rgb * 0.546274 * (n.x * n.x - n.y * n.y);
+    return max(c, vec3(0.0));
+}
+
+// ACES filmic curve (Narkowicz fit).
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
+}
+
 fn shade(base: vec3<f32>, n: vec3<f32>, ao: f32) -> vec3<f32> {
+    if g.light.x > 0.5 {
+        let lit = base * env_light(n) * mix(0.3, 1.0, ao) * g.light.y;
+        return select(lit, aces(lit), g.light.z > 0.5);
+    }
     let sun = normalize(g.sun.xyz);
     let diffuse = max(dot(n, sun), 0.0);
     // Hemisphere sky light: bright from above, dim from below.

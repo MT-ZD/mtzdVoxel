@@ -26,6 +26,11 @@ pub struct Globals {
     pub sun: [f32; 4],
     pub params: [f32; 4],
     pub grid: [f32; 4],
+    /// Image-based lighting: irradiance as 9 spherical harmonics (RGB),
+    /// pre-scaled so the shader's sum is the diffuse light.
+    pub env: [[f32; 4]; 9],
+    /// x: image-based lighting on, y: exposure, z: tone map (ACES).
+    pub light: [f32; 4],
 }
 
 #[repr(C)]
@@ -111,6 +116,8 @@ impl SceneFrame {
             sun: [sun.x, sun.y, sun.z, if ortho { 1.0 } else { 0.0 }],
             params: [size_px[0] as f32, size_px[1] as f32, edges, vpm as f32],
             grid: [1.0, grid.1, distance, grid.0 as f32],
+            env: [[0.0; 4]; 9],
+            light: [0.0; 4],
         }
     }
 }
@@ -120,6 +127,7 @@ struct Targets {
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    resolve_tex: wgpu::Texture,
     blit_bind: wgpu::BindGroup,
 }
 
@@ -372,13 +380,23 @@ impl Gpu {
         };
         let msaa = tex("scene msaa", SCENE_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let depth = tex("scene depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let resolve = tex("scene", SCENE_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let resolve = resolve_tex.create_view(&Default::default());
         let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit"),
             layout: &self.blit_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
         });
-        self.targets = Some(Targets { size, msaa, depth, resolve, blit_bind });
+        self.targets = Some(Targets { size, msaa, depth, resolve, resolve_tex, blit_bind });
     }
 
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, item: &DrawItem) {
@@ -506,6 +524,11 @@ impl Gpu {
                 pass.draw(0..6, s..s + f.lines_top.len() as u32);
             }
         }
+    }
+
+    /// The last rendered frame (sRGB, premultiplied alpha), for reading back.
+    pub fn resolved(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.resolve_tex)
     }
 
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'static>) {

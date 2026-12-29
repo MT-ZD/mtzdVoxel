@@ -148,7 +148,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.separator();
                     cmd_items(ui, app, &[Cmd::Save, Cmd::SaveAs]);
                     ui.separator();
-                    cmd_items(ui, app, &[Cmd::Export, Cmd::QuickExport]);
+                    cmd_items(ui, app, &[Cmd::Export, Cmd::QuickExport, Cmd::RenderTurnaround]);
                     ui.separator();
                     cmd_items(ui, app, &[Cmd::CloseTab, Cmd::Quit]);
                 });

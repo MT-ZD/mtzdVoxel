@@ -198,6 +198,7 @@ those settings before, tick **mtzdVoxel** under
 
 - Tabs, autosave, crash recovery, atomic saves with an optional backup, recent files, and a single instance that opens files handed to it.
 - **glTF export:** GLB, self-contained `.gltf`, or `.gltf` + `.bin` + `.png`; greedy meshing; a UV atlas where single-coloured quads share one texel, identical patterns are stored once and islands are skyline-packed (padding and power-of-two sizes optional), or vertex colours; pivot at the bottom centre, the centre or the world origin, or each object's own origin when one is set.
+- **Turnaround videos** (File ▸ Render Turnaround…): the model spinning a full turn as a WebM (VP9) or a looping animated WebP (lossy, or lossless at quality 100), with an alpha channel on a transparent background, or over a colour or an HDRI. Light it with the studio light or an equirectangular `.hdr` / `.exr` HDRI (diffuse image-based lighting, turnable, with exposure); the HDRI turns with the camera, so the background holds still while the light sweeps across the model. In scenes with several objects it renders the whole scene or just the selected objects. The model spins around its centre of mass (so lopsided models don't wobble) or the middle of its bounding box. Size, length, frame rate, zoom (closer than the automatic fit), elevation, start angle, direction, orthographic and voxel edges are options, the framing fits the model all the way round, and a live preview scrubs through the turn. Rendering runs in the background with a progress bar. Encoding uses libvpx and libwebp (part of the Flatpak runtime and most Linux systems).
 - **`.mvox`** is a zip with the document as JSON, run-length encoded objects (voxels, planes, painted faces) and a preview image.
 
 ### Godot
@@ -224,6 +225,7 @@ Build Up, and "see through" X-ray.
     mtzd-voxel --export IN.mvox OUT.glb|OUT.gltf [OPTIONS]  convert to glTF without a window
     mtzd-voxel --voxelize IN.obj OUT.mvox [--vpm N] [--name NAME]  fill a mesh with voxels
     mtzd-voxel --thumbnail IN|- OUT|- [SIZE]     PNG preview (CPU only)
+    mtzd-voxel --turnaround OUT.webm|OUT.webp FILE [OPTIONS]  render a turnaround without a window
     mtzd-voxel --install-desktop                 register launcher, icons, MIME type, thumbnailer
     mtzd-voxel --write-icons DIR                 write the hicolor icon set (packaging)
     mtzd-voxel --screenshot OUT.png [FILE] [--size WxH] [--scale S] [--frames N]
@@ -240,6 +242,11 @@ object and triangle count. Options: `--vertex-colors`, `--no-greedy`,
 `--power-of-two`, and `--separate` (`.gltf` + `.bin` + `.png`). It exits with 0 on success, 1 if the export
 failed, and 2 on a usage error. From the Flatpak, use
 `flatpak run pro.mtzd.MtzdVoxel --export …`.
+
+`--turnaround` options: `--size WxH`, `--seconds S`, `--fps N`, `--quality 1-100`, `--spin mass|bounds`, `--zoom X` (1 fits the model, 2 is twice as close),
+`--pitch DEG`, `--yaw DEG`, `--clockwise`, `--ortho`, `--edges`, `--hdri FILE`,
+`--rotation DEG`, `--exposure EV`, `--studio-light`,
+`--background transparent|hdri|RRGGBB`, and `--still N` to write frame N as a PNG instead.
 
 None of the headless modes (`--export`, `--thumbnail`, `--screenshot`,
 `--script`) write settings, recent files or autosaves.

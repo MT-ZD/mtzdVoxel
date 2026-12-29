@@ -21,7 +21,7 @@ pub struct ExportState {
 }
 
 /// Changes whenever any object's voxels, visibility or position change.
-fn doc_key(app: &App) -> u64 {
+pub(crate) fn doc_key(app: &App) -> u64 {
     let mut k = app.doc.vpm as u64;
     for o in &app.doc.objects {
         k = k.wrapping_mul(1_000_003) ^ o.vol.rev ^ (o.visible as u64) << 63 ^ (o.offset.x as u64) << 20 ^ (o.offset.y as u64) << 40 ^ o.offset.z as u64;

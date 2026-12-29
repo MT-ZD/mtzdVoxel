@@ -9,6 +9,9 @@ mod fx;
 mod pixel;
 mod quick_sketch;
 mod stray;
+mod turnaround;
+mod webm;
+mod webp;
 mod axes;
 mod camera;
 mod color;
@@ -161,6 +164,17 @@ fn main() -> eframe::Result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("voxelize failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--turnaround") {
+        // --turnaround OUT.webm FILE [options] (see turnaround::run)
+        match turnaround::run(&args[i + 1..]) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("turnaround failed: {e}");
                 std::process::exit(1);
             }
         }

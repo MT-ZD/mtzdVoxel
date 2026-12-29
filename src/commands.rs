@@ -18,6 +18,7 @@ pub enum Cmd {
     SaveAs,
     Export,
     QuickExport,
+    RenderTurnaround,
     CloseTab,
     NextTab,
     PrevTab,
@@ -234,7 +235,7 @@ impl Cmd {
     pub fn all() -> Vec<Cmd> {
         use Cmd::*;
         let mut v = vec![
-            New, Open, Save, SaveAs, Export, QuickExport, CloseTab, NextTab, PrevTab, Quit, Undo, Redo, Preferences, NewObject, Duplicate, Delete, MergeObjects, SetOrigin, SetOriginBottom, ClearOrigin, SeparateVoxels, CopyVoxelsToObject, SplitLooseParts, SelectStray, DeleteStray, ToggleHidden, ToggleLocked, Rename, FlipX, FlipY, FlipZ, RotateX, RotateY,
+            New, Open, Save, SaveAs, Export, QuickExport, RenderTurnaround, CloseTab, NextTab, PrevTab, Quit, Undo, Redo, Preferences, NewObject, Duplicate, Delete, MergeObjects, SetOrigin, SetOriginBottom, ClearOrigin, SeparateVoxels, CopyVoxelsToObject, SplitLooseParts, SelectStray, DeleteStray, ToggleHidden, ToggleLocked, Rename, FlipX, FlipY, FlipZ, RotateX, RotateY,
             RotateZ, DropToGround, Hollow, ClearObject, NewSketch, FinishSketch, ApplyExtrude, DeleteSketch, ToggleConstruction, FrameAll, FrameSelection,
         ];
         v.extend(Cmd::VIEWS.map(View));
@@ -254,6 +255,7 @@ impl Cmd {
             SaveAs => "save copy, rename file",
             Export => "gltf, glb, mesh, model, game, unity, godot, unreal, blender, uv, texture, atlas",
             QuickExport => "export again, re-export, gltf, glb",
+            RenderTurnaround => "turntable, turnaround, video, webm, spin, render, clip, animation, hdri, showcase",
             CloseTab => "close file, close tab",
             Quit => "exit, close app",
             Preferences => "settings, options, configure",
@@ -364,6 +366,7 @@ impl Cmd {
             SaveAs => m("Save As…", icon::FLOPPY_DISK_BACK, &[ks!(CMD_SHIFT, S)], C::File, Global),
             Export => m("Export glTF…", icon::EXPORT, &[ks!(CMD_ALT, S)], C::File, Global),
             QuickExport => m("Export Again", icon::ARROW_SQUARE_OUT, &[ks!(CMD, E)], C::File, Global),
+            RenderTurnaround => m("Render Turnaround…", icon::FILM_STRIP, &[], C::File, Global),
             CloseTab => m("Close Document", icon::X, &[ks!(CMD, W)], C::File, Global),
             NextTab => m("Next Document Tab", icon::ARROW_RIGHT, &[ks!(CMD, Tab), ks!(CMD, PageDown)], C::File, Global),
             PrevTab => m("Previous Document Tab", icon::ARROW_LEFT, &[ks!(CMD_SHIFT, Tab), ks!(CMD, PageUp)], C::File, Global),
@@ -592,6 +595,7 @@ impl Cmd {
             SaveAs => app.save(true),
             Export => app.ui.export.open = true,
             QuickExport => app.quick_export(),
+            RenderTurnaround => app.ui.turnaround.open = true,
             CloseTab => app.request_close_tab(app.tab),
             NextTab => app.next_tab(1),
             PrevTab => app.next_tab(-1),

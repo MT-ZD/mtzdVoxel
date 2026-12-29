@@ -24,6 +24,7 @@
 //! shot out.png | dump | voxels   (state / every voxel and painted face, with colours)
 //! paintfaces on|off | axis plane auto|x|y|z | axis sketch x|y|z (same as the keys)
 //! editsketch [ID]          enter sketch mode on a sketch (default: the first)
+//! hdri PATH [background]   load an HDRI into the Render Turnaround dialog
 //! ```
 
 use glam::IVec3;
@@ -422,6 +423,12 @@ impl Session {
                 self.frame(Vec::new());
             }
             // Every voxel (world cell) and painted face: small scenes only.
+            "hdri" => {
+                // hdri PATH [background]: the turnaround dialog's HDRI.
+                let p = words.get(1).ok_or("hdri path")?;
+                self.app.ui.turnaround.set_env(std::path::Path::new(p), words.iter().any(|w| w == "background"))?;
+                self.frame(Vec::new());
+            }
             "voxels" => {
                 for o in &self.app.doc.objects {
                     let mut v = Vec::new();

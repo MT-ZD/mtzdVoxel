@@ -13,7 +13,7 @@ egui-phosphor = "0.14.0"
 flate2 = "1.1.11"
 fontdb = "0.24.0"
 glam = { version = "0.30", features = ["bytemuck", "serde"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "hdr", "exr", "jpeg"] }
 libc = "0.2"
 pollster = "1.0.1"
 raw-window-handle = "0.6"
