@@ -165,13 +165,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     });
                     ui.menu_button("Object", |ui| {
                         ui.set_min_width(260.0);
-                        cmd_items(ui, app, &[Cmd::NewObject, Cmd::Duplicate, Cmd::MergeObjects, Cmd::Delete]);
+                        cmd_items(ui, app, &[Cmd::NewObject, Cmd::Duplicate, Cmd::MergeObjects, Cmd::SplitLooseParts, Cmd::Delete]);
+                        cmd_items(ui, app, &[Cmd::SeparateVoxels, Cmd::CopyVoxelsToObject]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::SelectStray, Cmd::DeleteStray]);
                         ui.separator();
                         cmd_items(ui, app, &[Cmd::RotateX, Cmd::RotateY, Cmd::RotateZ]);
                         ui.separator();
                         cmd_items(ui, app, &[Cmd::FlipX, Cmd::FlipY, Cmd::FlipZ]);
                         ui.separator();
                         cmd_items(ui, app, &[Cmd::DropToGround, Cmd::Hollow, Cmd::ClearObject]);
+                        ui.separator();
+                        cmd_items(ui, app, &[Cmd::SetOrigin, Cmd::SetOriginBottom, Cmd::ClearOrigin]);
                         ui.separator();
                         cmd_items(ui, app, &[Cmd::ToggleHidden, Cmd::ToggleLocked, Cmd::Rename]);
                     });
@@ -189,7 +194,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.menu_button("View", |ui| {
                     ui.set_min_width(250.0);
                     if app.mode == crate::pixel::Mode::Pixel {
-                        cmd_items(ui, app, &[Cmd::Pixel(PixelCmd::Fit), Cmd::Pixel(PixelCmd::Grid), Cmd::Pixel(PixelCmd::Underlay)]);
+                        cmd_items(ui, app, &[Cmd::Pixel(PixelCmd::Fit), Cmd::Pixel(PixelCmd::Grid), Cmd::Pixel(PixelCmd::Underlay), Cmd::Pixel(PixelCmd::DepthShade)]);
                         ui.separator();
                     }
                     cmd_items(ui, app, &[Cmd::FrameAll, Cmd::FrameSelection]);
@@ -198,7 +203,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         cmd_item(ui, app, Cmd::View(v));
                     }
                     ui.separator();
-                    cmd_items(ui, app, &[Cmd::ToggleOrtho, Cmd::ToggleGrid, Cmd::ToggleEdges, Cmd::ToggleXray, Cmd::ToggleReference, Cmd::ToggleStudio]);
+                    cmd_items(ui, app, &[Cmd::ToggleOrtho, Cmd::ToggleGrid, Cmd::ToggleEdges, Cmd::ToggleXray, Cmd::ToggleStray, Cmd::ToggleReference, Cmd::ToggleStudio]);
                     ui.separator();
                     cmd_items(ui, app, &[Cmd::ToggleMode, Cmd::ProjectSide]);
                     ui.separator();
@@ -361,7 +366,7 @@ fn doc_tabs(ui: &mut Ui, app: &mut App) {
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::PLUS, egui::FontId::proportional(13.0), if resp.hovered() { theme::TEXT } else { TEXT_DIM });
     if super::widgets::tip(resp, "New document", Some(&format!("{}+N", crate::commands::CTRL_NAME))).clicked() {
-        app.ui.new_doc.open = true;
+        app.ui.welcome_open = true;
     }
     if let Some(i) = activate {
         app.switch_tab(i);

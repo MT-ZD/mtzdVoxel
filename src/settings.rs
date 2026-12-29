@@ -31,6 +31,8 @@ pub struct Settings {
     /// Pixel mode: the model's own colours show faded under transparent
     /// pixels (else just the checkerboard).
     pub pixel_underlay: bool,
+    /// Pixel mode, projections: deeper faces shaded darker (else true colours).
+    pub pixel_depth_shade: bool,
     /// Pixel mode: turn floating pixels with RotSprite (else nearest neighbour).
     pub pixel_rotsprite: bool,
     /// Right drag flies the camera (Godot style: look around, WASD / QE to
@@ -55,6 +57,10 @@ pub struct Settings {
     pub undo_limit: usize,
     /// Windows and macOS builds from CI: install newer releases on start.
     pub check_updates: bool,
+    /// Highlight tiny loose parts (stray voxels) in the viewport.
+    pub stray_highlight: bool,
+    /// Loose parts of at most this many voxels count as stray.
+    pub stray_size: u32,
     /// Aseprite executable for Edit in Aseprite; empty finds it.
     pub aseprite_path: String,
 }
@@ -72,6 +78,7 @@ impl Default for Settings {
             pixel_grid: false,
             tool_labels: true,
             pixel_underlay: true,
+            pixel_depth_shade: true,
             pixel_rotsprite: true,
             right_drag_fly: true,
             fly_speed: 4.0,
@@ -84,6 +91,8 @@ impl Default for Settings {
             picker: Default::default(),
             undo_limit: 120,
             check_updates: true,
+            stray_highlight: true,
+            stray_size: 4,
             aseprite_path: String::new(),
         }
     }

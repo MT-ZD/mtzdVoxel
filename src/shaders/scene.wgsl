@@ -122,21 +122,37 @@ fn fs_face(i: FaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
 }
 
 // ---------------------------------------------------------------------------
-// Ground grid: a large quad on y = grid height, lines every voxel and every
-// meter, fading with distance.
+// Grid: a large quad on the plane given by `grid` (w the normal axis: 1
+// the ground, 0 / 2 a side wall; y its position), lines every voxel and
+// every meter, fading with distance.
 
 struct GridOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
 };
 
+// The two in-plane coordinates of `p`: (x, z) on the ground, (z, y) on an
+// X wall, (x, y) on a Z wall.
+fn grid_uv(p: vec3<f32>) -> vec2<f32> {
+    let axis = u32(g.grid.w + 0.5);
+    if axis == 0u { return p.zy; }
+    if axis == 2u { return p.xy; }
+    return p.xz;
+}
+
+fn grid_point(uv: vec2<f32>, h: f32) -> vec3<f32> {
+    let axis = u32(g.grid.w + 0.5);
+    if axis == 0u { return vec3(h, uv.y, uv.x); }
+    if axis == 2u { return vec3(uv.x, uv.y, h); }
+    return vec3(uv.x, h, uv.y);
+}
+
 @vertex
 fn vs_grid(@builtin(vertex_index) vi: u32) -> GridOut {
     var c = array<vec2<f32>, 6>(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
     let ext = max(g.grid.z * 30.0, 400.0);
-    let centre = vec2(g.cam_pos.x, g.cam_pos.z);
-    let xz = centre + c[vi] * ext;
-    let p = vec3(xz.x, g.grid.y, xz.y);
+    let uv = grid_uv(g.cam_pos.xyz) + c[vi] * ext;
+    let p = grid_point(uv, g.grid.y);
     var o: GridOut;
     o.pos = g.view_proj * vec4(p, 1.0);
     o.world = p;
@@ -153,8 +169,11 @@ fn grid_line(coord: vec2<f32>, spacing: f32, width: f32) -> f32 {
 
 @fragment
 fn fs_grid(i: GridOut) -> @location(0) vec4<f32> {
-    let xz = i.world.xz;
-    let dist = length(g.cam_pos.xyz - i.world);
+    let xz = grid_uv(i.world);
+    let axis = u32(g.grid.w + 0.5);
+    // On a wall the camera faces it squarely: fade by in-plane distance.
+    var dist = length(g.cam_pos.xyz - i.world);
+    if axis != 1u { dist = length(xz - grid_uv(g.cam_pos.xyz)) + g.grid.z; }
     let fade = 1.0 - smoothstep(g.grid.z * 2.0, g.grid.z * 12.0, dist);
     let vpm = max(g.params.w, 1.0);
     // Fade the per-voxel grid out when cells get small on screen.
@@ -167,12 +186,17 @@ fn fs_grid(i: GridOut) -> @location(0) vec4<f32> {
     let meter = grid_line(xz, vpm, 1.3) * 0.38 * meter_alpha;
     var a = max(fine, meter);
     var col = vec3(0.55);
-    // Axis lines on the ground: X red, (display) Y green.
+    // Axis lines. Ground: X red, (display) Y green. X wall: the ground line
+    // is display Y (green); Z wall: X (red); the upright line is Z (blue).
     let fw = fwidth(xz);
     let ax = 1.0 - min(abs(xz.y) / max(fw.y * 1.5, 1e-5), 1.0);
     let az = 1.0 - min(abs(xz.x) / max(fw.x * 1.5, 1e-5), 1.0);
-    if ax > 0.01 { col = mix(col, vec3(0.86, 0.25, 0.25), ax); a = max(a, ax * 0.8); }
-    if az > 0.01 { col = mix(col, vec3(0.30, 0.75, 0.30), az); a = max(a, az * 0.8); }
+    var col_ax = vec3(0.86, 0.25, 0.25);
+    var col_az = vec3(0.30, 0.75, 0.30);
+    if axis == 0u { col_ax = vec3(0.30, 0.75, 0.30); col_az = vec3(0.30, 0.50, 0.95); }
+    if axis == 2u { col_az = vec3(0.30, 0.50, 0.95); }
+    if ax > 0.01 { col = mix(col, col_ax, ax); a = max(a, ax * 0.8); }
+    if az > 0.01 { col = mix(col, col_az, az); a = max(a, az * 0.8); }
     return vec4(col * a * fade, a * fade);
 }
 

@@ -27,7 +27,7 @@ Select a `.mvox` file and open the **Import** dock:
 | --- | --- | --- |
 | Mvox › Colors | Auto | Texture Atlas, Vertex Colors, or Auto (see below) |
 | Mvox › Greedy Meshing | on | merge coplanar faces into larger quads |
-| Mvox › Pivot | Bottom Center | or World Origin, Center |
+| Mvox › Pivot | Bottom Center | or World Origin, Center; objects with an origin set in mtzdVoxel use it instead |
 | Mvox › Merge Objects | off | all objects as one mesh |
 | Mvox › Include Hidden | off | import hidden objects too |
 | Mvox › Atlas Padding | off | 1-texel border around atlas islands (for mipmaps) |

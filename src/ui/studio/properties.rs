@@ -56,28 +56,65 @@ fn tool_options(app: &mut App, ui: &mut Ui) {
         Tool::Build | Tool::Erase | Tool::Paint | Tool::Plane => brush_options(app, ui),
         Tool::Fill => {
             paint_target(app, ui);
-            small(ui, if app.paint_faces { "Recolours the connected faces of one colour on the side you click." } else { "Recolours the connected voxels of one colour (or planes on one grid line)." });
+            widgets::prop_row(ui, "Region", |ui| {
+                widgets::segmented(ui, &mut app.fill_contiguous, &[(true, "Contiguous"), (false, "Every match")]);
+            });
+            small(
+                ui,
+                match (app.fill_contiguous, app.paint_faces) {
+                    (true, true) => "Recolours the connected faces of one colour on the side you click. Shift+click replaces that colour on every face of the object.",
+                    (true, false) => "Recolours the colour you click across the connected surface, around corners (or planes on one grid line); paint of other colours stays. Shift+click replaces that colour everywhere in the object.",
+                    (false, true) => "Replaces the clicked colour on every face of the object (any side, any piece) and its planes. Shift+click fills only the connected area.",
+                    (false, false) => "Replaces the clicked colour in every voxel and plane of the object. Shift+click fills only the connected area.",
+                },
+            );
             pixel_callout(app, ui);
             colour_row(app, ui);
         }
         Tool::BuildUp => {
             small(ui, "Click a face: the flat patch of connected faces of the same colour grows by one layer, in the colour of each face. Drag outward to add more layers, inward to dig in; right-click removes a layer. Hover to preview.");
         }
+        Tool::QuickSketch => {
+            let mut paint = app.quick_paint;
+            widgets::segmented_tips(
+                ui,
+                &mut paint,
+                &[
+                    (false, "Build", "The rectangle grows into layers of voxels (or digs into the face)"),
+                    (true, "Paint", "The rectangle paints the surface under it in the primary colour; no voxels are added or removed"),
+                ],
+                0.0,
+            );
+            app.quick_paint = paint;
+            ui.add_space(4.0);
+            if app.quick_paint {
+                paint_target(app, ui);
+                small(ui, if app.paint_faces {
+                    "Click a corner on the model, then the opposite corner (or drag between them): the faces of the surface you clicked take the primary colour, bumps and dips on it included (not surfaces above it). Shift draws a square; Esc or right-click cancels."
+                } else {
+                    "Click a corner on the model, then the opposite corner (or drag between them): the voxels of the surface you clicked take the primary colour (bumps and dips on it too). Then move the pointer into the face to paint deeper layers (or type a number); click to apply. Shift draws a square; Esc or right-click cancels."
+                });
+            } else {
+                small(ui, "Click a corner on a face or the ground, then the opposite corner (or drag between them). Then move the pointer to raise the rectangle in layers of the primary colour, or into the face to dig; click to apply. Shift draws a square; type a number for an exact height; Esc or right-click cancels. No sketch is kept.");
+            }
+            colour_row(app, ui);
+        }
         Tool::Picker => small(ui, "Click a voxel or plane to make its colour the primary colour."),
         Tool::Select => {
             select_target(app, ui);
             ui.add_space(4.0);
             if app.select_voxels {
-                let n = app.live_voxel_selection().len();
+                let cells = app.live_voxel_selection();
+                let n = cells.len();
                 if n > 0 {
-                    ui.label(RichText::new(format!("{n} voxel{} selected", if n == 1 { "" } else { "s" })).size(theme::FONT_SM));
+                    ui.label(RichText::new(format!("{} selected", app.describe_voxels(&cells))).size(theme::FONT_SM));
                 }
                 small(ui, if app.ui.xray {
                     "X-ray is on: the box selects every voxel inside it, hidden ones too."
                 } else {
                     "The box selects the voxels you can see; turn on X-ray (Z) to select through the model."
                 });
-                small(ui, &format!("Drag a box to select (Shift adds, {} removes; click picks one). Shift+D duplicates and moves. Arrows nudge, Page Up/Down vertical, Del deletes, Esc deselects. Right-drag orbits.", crate::commands::CTRL_NAME));
+                small(ui, &format!("Drag a box to select (Shift adds, {} removes; click picks one). Shift+D duplicates and moves. Shift+P separates them into a new object. Arrows nudge, Page Up/Down vertical, Del deletes, Esc deselects. Right-drag orbits.", crate::commands::CTRL_NAME));
                 ui.horizontal(|ui| {
                     if ui.add_enabled(n > 0, egui::Button::new(format!("{}  Delete", icon::TRASH))).clicked() {
                         app.delete_voxels();
@@ -86,6 +123,18 @@ fn tool_options(app: &mut App, ui: &mut Ui) {
                         app.set_voxel_selection(Vec::new());
                     }
                 });
+                ui.horizontal(|ui| {
+                    use crate::commands::Cmd;
+                    let b = egui::Button::new(format!("{}  Separate", icon::SCISSORS));
+                    if widgets::tip(ui.add_enabled(n > 0, b), "Rip the selected voxels out into a new object, in place", Cmd::SeparateVoxels.shortcut_text().as_deref()).clicked() {
+                        app.separate_voxels(false);
+                    }
+                    let b = egui::Button::new(format!("{}  Copy to object", icon::COPY));
+                    if widgets::tip(ui.add_enabled(n > 0, b), "Copy the selected voxels into a new object, in place, keeping the originals", Cmd::CopyVoxelsToObject.shortcut_text().as_deref()).clicked() {
+                        app.separate_voxels(true);
+                    }
+                });
+                origin_row(app, ui, n > 0);
             } else {
                 small(ui, &format!("Click an object, or the size reference, or drag a box to select (Shift adds, {} removes). Arrow keys nudge by a voxel, Shift by a meter, Page Up/Down vertically. M switches to voxel box selection.", crate::commands::CTRL_NAME));
             }
@@ -346,6 +395,33 @@ fn paint_target(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Set the object origin (pivot) at the selection: its middle or the
+/// middle of its bottom; clear it.
+fn origin_row(app: &mut App, ui: &mut Ui, enabled: bool) {
+    use crate::commands::Cmd;
+    let what = if app.select_voxels { "the selected voxels" } else { "the object" };
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(64.0, 22.0), Sense::hover());
+        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "ORIGIN", egui::FontId::proportional(10.5), TEXT_DIM);
+        let tip = format!("Put the object's origin (pivot) in the middle of {what}: the export places the model there and rotations turn about it");
+        let b = egui::Button::new(format!("{}  Centre", icon::CROSSHAIR)).min_size(vec2(0.0, 22.0));
+        if widgets::tip(ui.add_enabled(enabled && Cmd::SetOrigin.enabled(app), b), &tip, Cmd::SetOrigin.shortcut_text().as_deref()).clicked() {
+            app.set_origin(false);
+        }
+        let tip = format!("Put the object's origin at the middle of the bottom of {what} (where it stands)");
+        let b = egui::Button::new(format!("{}  Bottom", icon::ALIGN_BOTTOM_SIMPLE)).min_size(vec2(0.0, 22.0));
+        if widgets::tip(ui.add_enabled(enabled && Cmd::SetOriginBottom.enabled(app), b), &tip, None).clicked() {
+            app.set_origin(true);
+        }
+        if Cmd::ClearOrigin.enabled(app) {
+            let b = egui::Button::new(icon::X).min_size(vec2(22.0, 22.0));
+            if widgets::tip(ui.add(b), "Clear the origin: exports use the pivot from the export settings", None).clicked() {
+                app.clear_origin();
+            }
+        }
+    });
+}
+
 /// Rotate 90° / flip the selection (voxels in Voxels mode, else objects),
 /// one button per display axis in its colour.
 fn transform_rows(app: &mut App, ui: &mut Ui) {
@@ -377,6 +453,7 @@ fn transform_rows(app: &mut App, ui: &mut Ui) {
     }
     // Objects: stand them on the floor, centred on the origin.
     if !app.select_voxels {
+        origin_row(app, ui, true);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(64.0, 22.0), Sense::hover());
             ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "PLACE", egui::FontId::proportional(10.5), TEXT_DIM);

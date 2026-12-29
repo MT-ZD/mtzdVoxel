@@ -1019,3 +1019,48 @@ fn sketch_drawing_snaps_become_constraints() {
     let s = a.doc.sketch(id).unwrap();
     assert_eq!((s.shapes.len(), s.constraints.len()), (2, 1));
 }
+
+#[test]
+fn origin_at_selected_voxel_drives_rotation_and_export() {
+    use crate::voxel::rgb;
+    let mut a = app();
+    let id = a.doc.objects[0].id;
+    a.selected = vec![id];
+    // An L: a bar along X with a post at its far end (the hinge).
+    for x in 0..5 {
+        a.doc.objects[0].vol.set(IVec3::new(x, 0, 0), rgb(9, 9, 9));
+    }
+    a.doc.objects[0].vol.set(IVec3::new(4, 1, 0), rgb(1, 2, 3));
+    a.doc.objects[0].offset = IVec3::new(10, 0, 0);
+    a.tool = Tool::Select;
+    a.select_voxels = true;
+    a.set_voxel_selection(vec![(id, IVec3::new(4, 1, 0))]);
+    a.set_origin(false);
+    assert_eq!(a.doc.objects[0].world_pivot(), Some(glam::Vec3::new(14.5, 1.5, 0.5)));
+    // Turning the object keeps that voxel where it is.
+    a.select_voxels = false;
+    let ctx = egui::Context::default();
+    for _ in 0..4 {
+        crate::commands::Cmd::RotateY.run(&mut a, &ctx);
+        let o = &a.doc.objects[0];
+        let mut hinge = None;
+        o.vol.for_each(|p, c| {
+            if c == rgb(1, 2, 3) {
+                hinge = Some(p + o.offset);
+            }
+        });
+        assert_eq!(hinge, Some(IVec3::new(14, 1, 0)));
+        assert_eq!(o.world_pivot(), Some(glam::Vec3::new(14.5, 1.5, 0.5)));
+    }
+    crate::commands::Cmd::FlipX.run(&mut a, &ctx);
+    assert!(a.doc.objects[0].vol.solid(IVec3::new(14, 1, 0) - a.doc.objects[0].offset));
+    // The export node sits at the origin (metres).
+    let opts = crate::export::ExportOptions { format: crate::export::Format::Gltf, ..Default::default() };
+    let (bytes, _) = crate::export::build(&a.doc, &opts).unwrap();
+    let js: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let vpm = a.doc.vpm as f64;
+    let t: Vec<f64> = js["nodes"][0]["translation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!((t[0] - 14.5 / vpm).abs() < 1e-6 && (t[1] - 1.5 / vpm).abs() < 1e-6 && (t[2] - 0.5 / vpm).abs() < 1e-6, "{t:?}");
+    a.clear_origin();
+    assert!(a.doc.objects[0].pivot.is_none());
+}

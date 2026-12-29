@@ -348,6 +348,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback { frame: Arc::new(frame) }));
 
     overlay_2d(app, ui, rect);
+    app.update_stray();
+    stray_overlay(app, ui, rect);
     if app.ui.surface_pick {
         surface_pick_banner(app, ui, rect);
     }
@@ -369,6 +371,92 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if app.ui.cam_anim.is_some() || meshed > 0 {
         ctx.request_repaint();
     }
+}
+
+/// Stray voxels: a pulsing ring on each (seen through the model, as they
+/// may be tiny or hidden), an arrow at the edge for those out of view, and
+/// a banner to select or delete them.
+fn stray_overlay(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let cells = app.stray_voxels();
+    if cells.is_empty() {
+        return;
+    }
+    const COL: Color32 = Color32::from_rgb(0xFF, 0x3D, 0xF0);
+    let painter = ui.painter_at(rect);
+    let t = ui.input(|i| i.time) as f32;
+    let pulse = (t * 4.0).sin() * 0.5 + 0.5;
+    // Keep clear of the banner along the bottom.
+    let inner = Rect::from_min_max(rect.min + vec2(18.0, 18.0), rect.max - vec2(18.0, 56.0));
+    let mut edge: Vec<Pos2> = Vec::new();
+    for (id, c) in cells.iter().take(2000) {
+        let Some(o) = app.doc.get(*id) else { continue };
+        let w = (*c + o.offset).as_vec3() + Vec3::splat(0.5);
+        let seen = app.project(w);
+        match seen.filter(|p| inner.contains(*p)) {
+            Some(p) => {
+                // At least a ring of 9 px, else the voxel's own size.
+                let px = app.project(w + app.camera.right() * 0.5).map_or(0.0, |q| (q - p).length());
+                let r = px.max(9.0) + 3.0 * pulse;
+                painter.circle_stroke(p, r + 1.0, Stroke::new(3.5, Color32::from_black_alpha(140)));
+                painter.circle_stroke(p, r, Stroke::new(2.0, COL));
+                painter.circle_filled(p, 2.0, COL);
+            }
+            None => {
+                // In front: towards where it projects; behind: by its side
+                // of the camera.
+                let d = w - app.camera.eye();
+                let dir = seen.map_or(vec2(d.dot(app.camera.right()), -d.dot(app.camera.up())), |p| p - inner.center());
+                let dir = if dir.length() < 1e-4 { vec2(0.0, 1.0) } else { dir.normalized() };
+                // Where the ray from the centre leaves the inner rect.
+                let c = inner.center();
+                let k = ((inner.width() * 0.5) / dir.x.abs().max(1e-4)).min((inner.height() * 0.5) / dir.y.abs().max(1e-4));
+                let p = c + dir * k;
+                if !edge.iter().any(|q| q.distance(p) < 14.0) {
+                    edge.push(p);
+                    let n = vec2(-dir.y, dir.x);
+                    let tip = p + dir * (4.0 + 3.0 * pulse);
+                    let pts = vec![tip, tip - dir * 16.0 + n * 5.5, tip - dir * 16.0 - n * 5.5];
+                    let shaft = [tip - dir * 14.0, tip - dir * 26.0];
+                    painter.line_segment(shaft, Stroke::new(5.0, Color32::from_black_alpha(140)));
+                    painter.line_segment(shaft, Stroke::new(2.5, COL));
+                    painter.add(egui::Shape::convex_polygon(pts, COL, Stroke::new(1.5, Color32::from_black_alpha(160))));
+                }
+            }
+        }
+    }
+    ui.ctx().request_repaint();
+    if !matches!(app.drag, Drag::None) {
+        return;
+    }
+    let n = cells.len();
+    let pos = rect.center_bottom() - vec2(0.0, 12.0);
+    egui::Area::new(egui::Id::new("stray_banner")).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos).show(ui.ctx(), |ui| {
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(0x2A, 0x14, 0x2A, 235))
+            .stroke(Stroke::new(1.0, COL.gamma_multiply(0.6)))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let text = format!("{}  {n} stray voxel{}", egui_phosphor::regular::CROSSHAIR, if n == 1 { "" } else { "s" });
+                    crate::ui::widgets::tip(
+                        ui.label(egui::RichText::new(text).size(theme::FONT_MD).color(COL)),
+                        &format!("Loose bits of up to {} voxels away from the rest of their object, e.g. a slip of the brush. The size and the highlight are in Preferences", app.settings.stray_size),
+                        None,
+                    );
+                    ui.add_space(4.0);
+                    if crate::ui::widgets::tip(ui.button(format!("{}  Select", egui_phosphor::regular::SELECTION)), "Select them (and show them) to check before deleting", None).clicked() {
+                        app.select_stray();
+                    }
+                    if crate::ui::widgets::tip(ui.button(format!("{}  Delete", egui_phosphor::regular::TRASH)), "Delete them all (undo brings them back)", None).clicked() {
+                        app.delete_stray();
+                    }
+                    if crate::ui::widgets::tip(ui.button(egui_phosphor::regular::EYE_SLASH), "Stop highlighting stray voxels (View menu turns it back on)", None).clicked() {
+                        app.settings.stray_highlight = false;
+                    }
+                });
+            });
+    });
 }
 
 /// Whether a press of `b` at the current hover position moves the camera
@@ -586,6 +674,22 @@ fn tool_input(app: &mut App, ui: &Ui, resp: &egui::Response, ray: Option<&Ray>) 
             return;
         }
     }
+    // Quick Sketch: clicks place the corners and apply, right click cancels.
+    if matches!(app.drag, Drag::Quick(_)) {
+        if pressed.contains(&PointerButton::Secondary) {
+            app.quick_finish(true);
+            return;
+        }
+        if let Some(r) = ray {
+            app.quick_update(r, mods.shift);
+        }
+        if pressed.contains(&PointerButton::Primary) {
+            app.quick_click();
+        } else if released.contains(&PointerButton::Primary) {
+            app.quick_release();
+        }
+        return;
+    }
     // A G grab follows the pointer: left click confirms, right click cancels.
     if let Drag::Grab(g) = &app.drag {
         if g.modal {
@@ -644,7 +748,7 @@ fn tool_input(app: &mut App, ui: &Ui, resp: &egui::Response, ray: Option<&Ray>) 
         Drag::Grab(g) => !g.modal && released.contains(&PointerButton::Primary),
         Drag::Rotate(r) => !r.modal && released.contains(&PointerButton::Primary),
         Drag::BuildUp { button, .. } => released.contains(button),
-        Drag::None => false,
+        Drag::None | Drag::Quick(_) => false,
         _ => released.contains(&PointerButton::Primary),
     };
     if ends {
@@ -690,6 +794,7 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
         Tool::Build | Tool::Plane if mods.command => start_stroke(app, ray, pos, Tool::Erase, PointerButton::Primary),
         Tool::Build | Tool::Erase | Tool::Paint | Tool::Plane => start_stroke(app, ray, pos, app.tool, PointerButton::Primary),
         Tool::BuildUp => start_build_up(app, ray, PointerButton::Primary),
+        Tool::QuickSketch => app.quick_start(),
         Tool::Fill => {
             let Some(p) = pick else { return };
             let Some(id) = p.obj else { return };
@@ -700,14 +805,24 @@ fn press(app: &mut App, ray: &Ray, pos: Pos2, mods: egui::Modifiers) {
             app.checkpoint("Fill");
             let color = app.primary.voxel();
             let faces = app.paint_faces;
+            // Shift flips Contiguous / Every match for this click.
+            let every = app.fill_contiguous == mods.shift;
             let o = app.doc.get_mut(id).unwrap();
-            let n = match p.hit.plane {
-                Some(k) => tools::flood_fill_planes(&mut o.vol, PlaneKey { axis: k.axis, pos: k.pos - o.offset }, color, 4_000_000),
-                None if faces => tools::flood_fill_faces(&mut o.vol, p.hit.cell - o.offset, dir_index(p.hit.normal), color, 4_000_000),
-                None => tools::flood_fill(&mut o.vol, p.hit.cell - o.offset, color, 4_000_000),
+            let plane = p.hit.plane.map(|k| PlaneKey { axis: k.axis, pos: k.pos - o.offset });
+            let (cell, dir) = (p.hit.cell - o.offset, dir_index(p.hit.normal));
+            let n = match plane {
+                _ if every => {
+                    let target = tools::fill_target(&o.vol, cell, dir, plane);
+                    tools::replace_colour(&mut o.vol, target, app.paint_faces, color, 16_000_000)
+                }
+                Some(k) => tools::flood_fill_planes(&mut o.vol, k, color, 4_000_000),
+                None if faces => tools::flood_fill_faces(&mut o.vol, cell, dir, color, 4_000_000),
+                None => tools::flood_fill(&mut o.vol, cell, dir, color, 4_000_000),
             };
             if n == 0 {
                 app.history.undo.pop();
+            } else if every {
+                app.notify(format!("Replaced the colour in {n} {}", if faces { "faces and planes" } else { "cells" }));
             } else {
                 app.notify(format!("Filled {n} {}", if faces { "faces" } else { "cells" }));
             }
@@ -1806,27 +1921,54 @@ fn update_ghosts(app: &mut App, shift: bool, picks: bool, erase: bool) {
         (true, Some(p)) if p.obj.is_some() => {
             let o = app.doc.get(p.obj.unwrap()).unwrap();
             let faces = app.paint_faces;
-            let key = hash_of((o.id, o.vol.rev, o.offset, p.hit.cell, p.hit.normal, p.hit.plane, faces, 3u8));
+            let every = app.fill_contiguous == shift;
             let (vol, off) = (&o.vol, o.offset);
             const LIMIT: usize = 300_000;
-            app.ghosts.fill.update_faces(key, || match p.hit.plane {
-                Some(k) => tools::fill_region_planes(vol, PlaneKey { axis: k.axis, pos: k.pos - off }, LIMIT).into_iter().map(|k| (k.pos + off, k.axis as usize * 2, true)).collect(),
-                None if faces => {
-                    let d = dir_index(p.hit.normal);
-                    tools::fill_region_faces(vol, p.hit.cell - off, d, LIMIT).into_iter().map(|c| (c + off, d, false)).collect()
+            let exposed = |cells: &[IVec3], out: &mut Vec<(IVec3, usize, bool)>| {
+                for c in cells {
+                    for (d, n) in mesher::DIRS.iter().enumerate() {
+                        if !vol.solid(*c + *n) {
+                            out.push((*c + off, d, false));
+                        }
+                    }
                 }
-                None => {
-                    let mut out = Vec::new();
-                    for c in tools::fill_region(vol, p.hit.cell - off, LIMIT) {
+            };
+            let plane = p.hit.plane.map(|k| PlaneKey { axis: k.axis, pos: k.pos - off });
+            let (cell, dir) = (p.hit.cell - off, dir_index(p.hit.normal));
+            if every {
+                // Every match: keyed on the colour, so moving over the
+                // same colour doesn't rescan the object. Shows the faces
+                // that will change colour.
+                let target = tools::fill_target(vol, cell, dir, plane);
+                let key = hash_of((o.id, o.vol.rev, o.offset, target, faces, 4u8));
+                app.ghosts.fill.update_faces(key, || {
+                    let m = tools::colour_matches(vol, target, faces, LIMIT);
+                    let mut out: Vec<_> = m.planes.iter().map(|k| (k.pos + off, k.axis as usize * 2, true)).collect();
+                    out.extend(m.faces.iter().map(|(c, d)| (*c + off, *d, false)));
+                    for c in &m.cells {
                         for (d, n) in mesher::DIRS.iter().enumerate() {
-                            if !vol.solid(c + *n) {
-                                out.push((c + off, d, false));
+                            if !vol.solid(*c + *n) && vol.face_color(*c, d) == target {
+                                out.push((*c + off, d, false));
                             }
                         }
                     }
                     out
-                }
-            });
+                });
+            } else {
+                let key = hash_of((o.id, o.vol.rev, o.offset, p.hit.cell, p.hit.normal, p.hit.plane, faces, 3u8));
+                app.ghosts.fill.update_faces(key, || match plane {
+                    Some(k) => tools::fill_region_planes(vol, k, LIMIT).into_iter().map(|k| (k.pos + off, k.axis as usize * 2, true)).collect(),
+                    None if faces => tools::fill_region_faces(vol, cell, dir, LIMIT).into_iter().map(|c| (c + off, dir, false)).collect(),
+                    None => {
+                        // The faces that will change: those showing the colour.
+                        let target = vol.face_color(cell, dir);
+                        let mut out = Vec::new();
+                        exposed(&tools::fill_region(vol, cell, dir, LIMIT), &mut out);
+                        out.retain(|(c, d, _)| vol.face_color(*c - off, *d) == target);
+                        out
+                    }
+                });
+            }
         }
         _ => app.ghosts.fill.clear(),
     }
@@ -1966,10 +2108,28 @@ pub fn show_preview(app: &mut App, ui: &mut Ui, rect: Rect) {
     }
 }
 
+/// The grid's plane as (normal axis, position). The ground (Y, at 0),
+/// except when looking straight from a side, where it would be edge-on:
+/// then (orthographic) a wall behind the model facing the camera, as in
+/// Blender.
+fn grid_plane(app: &App) -> (u32, f32) {
+    let b = app.camera.back();
+    // Orthographic only: in perspective a wall behind the model looks
+    // smaller than it, so its lines wouldn't match the voxels.
+    if !app.camera.ortho || b.y.abs() > 0.05 {
+        return (1, 0.0);
+    }
+    let axis = if b.x.abs() > 0.995 { 0 } else if b.z.abs() > 0.995 { 2 } else { return (1, 0.0) };
+    // Just behind everything, seen from the camera's side.
+    let (lo, hi) = app.doc.bounds().unwrap_or((IVec3::ZERO, IVec3::ZERO));
+    let pos = if b[axis] > 0.0 { lo[axis].min(0) as f32 - 0.02 } else { hi[axis].max(0) as f32 + 0.02 };
+    (axis as u32, pos)
+}
+
 fn build_frame(app: &App, size_px: [u32; 2]) -> SceneFrame {
     let aspect = size_px[0] as f32 / size_px[1].max(1) as f32;
     let cam = &app.camera;
-    let globals = SceneFrame::globals(cam.view_proj(aspect), cam.eye(), size_px, cam.ortho, if app.ui.show_edges { 1.0 } else { 0.0 }, app.doc.vpm, 0.0, cam.distance);
+    let globals = SceneFrame::globals(cam.view_proj(aspect), cam.eye(), size_px, cam.ortho, if app.ui.show_edges { 1.0 } else { 0.0 }, app.doc.vpm, grid_plane(app), cam.distance);
     let mut opaque = Vec::new();
     for o in app.doc.objects.iter().filter(|o| o.visible) {
         let Some(m) = app.meshes.objects.get(&o.id) else { continue };
@@ -2382,14 +2542,98 @@ fn overlay_2d(app: &mut App, ui: &Ui, rect: Rect) {
             crate::voxel_select::SelMode::Remove => "−",
             _ => "",
         };
-        if !hint.is_empty() {
-            painter.text(p + vec2(10.0, 10.0), Align2::LEFT_TOP, hint, FontId::proportional(14.0), col);
+        // What's inside, beside the pointer (worked out again only when
+        // the box or the view changes).
+        let key = (r, app.camera, app.ui.xray);
+        let fresh = app.ui.box_info.as_ref().is_some_and(|(r0, c0, x0, _)| (*r0, *c0, *x0) == key);
+        if !fresh && r.width().max(r.height()) >= 4.0 {
+            let text = if app.select_voxels {
+                let cells = app.box_pick(r);
+                app.describe_voxels(&cells)
+            } else {
+                let n = app.box_pick_objects(r).len();
+                format!("{n} object{}", if n == 1 { "" } else { "s" })
+            };
+            app.ui.box_info = Some((r, app.camera, app.ui.xray, text));
         }
+        if let Some((_, _, _, text)) = app.ui.box_info.as_ref().filter(|_| r.width().max(r.height()) >= 4.0) {
+            label(p, format!("{hint}{}{text}", if hint.is_empty() { "" } else { " " }));
+        }
+    } else {
+        app.ui.box_info = None;
     }
     // Build Up layer count.
     if let (Drag::BuildUp { layers, region, .. }, Some(p)) = (&app.drag, pointer) {
         let what = if *layers > 0 { format!("+{layers} layer{}", if *layers == 1 { "" } else { "s" }) } else { format!("−{} layer{}", -layers, if *layers == -1 { "" } else { "s" }) };
         label(p, format!("{what} · {} faces", region.len()));
+    }
+    // Quick Sketch: the rectangle on its face (and its top while raising).
+    if let Drag::Quick(q) = &app.drag {
+        let (lo, hi) = q.bounds();
+        let a = q.axis();
+        let col = app.primary.to_color32(1.0);
+        let ring = |level: f32| -> Vec<Pos2> {
+            let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+            let corner = |cu: i32, cv: i32| {
+                let mut w = Vec3::ZERO;
+                w[a] = level;
+                w[u] = cu as f32;
+                w[v] = cv as f32;
+                w
+            };
+            [corner(lo[u], lo[v]), corner(hi[u] + 1, lo[v]), corner(hi[u] + 1, hi[v] + 1), corner(lo[u], hi[v] + 1)].into_iter().filter_map(|w| app.project(w)).collect()
+        };
+        let base = ring(q.face());
+        if base.len() == 4 {
+            if q.stage == crate::quick_sketch::Stage::Rect {
+                painter.add(egui::Shape::convex_polygon(base.clone(), col.gamma_multiply(0.35), Stroke::NONE));
+            }
+            painter.add(egui::Shape::closed_line(base.clone(), Stroke::new(3.0, Color32::from_black_alpha(160))));
+            painter.add(egui::Shape::closed_line(base, Stroke::new(1.5, theme::ACCENT)));
+        }
+        if q.stage == crate::quick_sketch::Stage::Height {
+            // Painting goes in from the surface; building out of it.
+            let top = if q.paint { ring(q.face() - q.normal()[a] as f32 * q.layers as f32) } else { ring(q.face() + q.normal()[a] as f32 * q.layers as f32) };
+            if top.len() == 4 {
+                painter.add(egui::Shape::dashed_line(&[top.clone(), vec![top[0]]].concat(), Stroke::new(1.5, theme::ACCENT), 4.0, 3.0));
+            }
+        }
+        if let Some(p) = pointer {
+            label(p, q.label());
+        }
+    } else if app.tool == Tool::QuickSketch && matches!(app.drag, Drag::None) {
+        // Where the first corner would go.
+        if let Some(h) = app.hover.filter(|_| pointer.is_some()) {
+            let (cell, n) = if h.hit.plane.is_some() { (h.hit.cell - h.hit.normal, h.hit.normal) } else { (h.hit.cell, h.hit.normal) };
+            let a = axis_of(n);
+            let level = (cell[a] + if n[a] > 0 { 1 } else { 0 }) as f32;
+            let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+            let pts: Vec<Pos2> = [(0, 0), (1, 0), (1, 1), (0, 1)]
+                .into_iter()
+                .filter_map(|(du, dv)| {
+                    let mut w = Vec3::ZERO;
+                    w[a] = level;
+                    w[u] = (cell[u] + du) as f32;
+                    w[v] = (cell[v] + dv) as f32;
+                    app.project(w)
+                })
+                .collect();
+            if pts.len() == 4 {
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, theme::ACCENT)));
+            }
+        }
+    }
+    // Custom origins of the selected objects.
+    for o in app.doc.objects.iter().filter(|o| o.visible && app.selected.contains(&o.id)) {
+        let Some(q) = o.world_pivot().and_then(|p| app.project(p)) else { continue };
+        let col = Color32::from_rgb(0xff, 0xb0, 0x40);
+        painter.circle_stroke(q, 7.0, Stroke::new(3.0, Color32::from_black_alpha(160)));
+        painter.circle_stroke(q, 7.0, Stroke::new(1.5, col));
+        for d in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+            painter.line_segment([q - d * 11.0, q - d * 3.0], Stroke::new(1.5, col));
+            painter.line_segment([q + d * 3.0, q + d * 11.0], Stroke::new(1.5, col));
+        }
+        painter.circle_filled(q, 2.0, col);
     }
     // The move gizmo, and the grab readout.
     app.draw_gizmo(&painter);

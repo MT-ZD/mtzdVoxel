@@ -193,7 +193,10 @@ fn show_passive(app: &mut App, ui: &mut Ui, full: Rect, pane: usize) -> bool {
     if let Some(sel) = &sel {
         draw_sel(&painter, img_rect, zoom, sel, h);
     }
-    let info = format!("{} · {}×{} · {}%", stack.patch.describe(), w, h, (zoom * 100.0).round());
+    let mut info = format!("{} · {}×{} · {}%", stack.patch.describe(), w, h, (zoom * 100.0).round());
+    if let Some(s) = &sel {
+        info += &sel_caption(s, w, h);
+    }
     painter.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, info, FontId::proportional(theme::FONT_SM), theme::TEXT_FAINT);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -218,7 +221,9 @@ fn draw_image(app: &App, painter: &egui::Painter, t: &Textures, img_rect: Rect, 
     }
     painter.image(t.blocked.id(), img_rect, uv, Color32::WHITE);
     painter.image(t.layers.id(), img_rect, uv, Color32::WHITE);
-    painter.image(t.depth.id(), img_rect, uv, Color32::WHITE);
+    if app.settings.pixel_depth_shade {
+        painter.image(t.depth.id(), img_rect, uv, Color32::WHITE);
+    }
     painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0, Color32::from_black_alpha(200)), egui::StrokeKind::Outside);
     // Pixel grid, if on and the pixels are big enough.
     if app.settings.pixel_grid && zoom >= 4.0 {
@@ -420,6 +425,9 @@ fn show_focused(app: &mut App, ui: &mut Ui, full: Rect, pane: usize) {
             if let Some(s) = pointer.map(|p| IRect::from_corners(*start, to_px(img_rect, zoom, p)).clip(w, h)).filter(|s| !s.is_empty()) {
                 let r = Rect::from_min_max(px_rect(s.x0, s.y0).min, px_rect(s.x1 - 1, s.y1 - 1).max);
                 ants(&painter, &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()]);
+                if let Some(p) = pointer {
+                    size_tag(&painter, p, format!("{} × {}", s.width(), s.height()));
+                }
             }
         }
         Drag::Lasso { pts, .. } => {
@@ -429,12 +437,32 @@ fn show_focused(app: &mut App, ui: &mut Ui, full: Rect, pane: usize) {
                 // The closing edge, fainter.
                 line = vec![*line.last().unwrap(), first];
                 painter.add(egui::Shape::dashed_line(&line, Stroke::new(1.0, Color32::from_white_alpha(140)), 3.0, 5.0));
+                // The size of the box around it.
+                let (lo, hi) = pts.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+                let r = IRect { x0: lo[0].floor() as i32, y0: lo[1].floor() as i32, x1: hi[0].floor() as i32 + 1, y1: hi[1].floor() as i32 + 1 }.clip(w, h);
+                if let (Some(p), false) = (pointer, r.is_empty()) {
+                    size_tag(&painter, p, format!("{} × {}", r.width(), r.height()));
+                }
             }
         }
         _ => {
             let p = pointer.filter(|p| rect.contains(*p) && !over_preview);
             draw_xf(app, ui, &painter, img_rect, zoom, p);
+            // What a transform is doing, beside the pointer.
+            if let (Drag::Xf { kind, .. }, Some(f), Some(p)) = (&app.pixel.drag, &app.pixel.floating, pointer) {
+                let [x0, y0, x1, y1] = f.bx.rect;
+                let text = match kind {
+                    XfKind::Scale(..) => format!("{} × {}", (x1 - x0).abs().round(), (y1 - y0).abs().round()),
+                    XfKind::Move => format!("{}, {}", x0.min(x1).round(), y0.min(y1).round()),
+                    XfKind::Rotate => format!("{}°", f.bx.angle.to_degrees().round()),
+                };
+                size_tag(&painter, p, text);
+            }
         }
+    }
+    // The ruler (while its tool is on).
+    if let (Tool::Ruler, Some(r)) = (app.pixel.tool, app.pixel.ruler) {
+        draw_ruler(&painter, img_rect, zoom, &r, app.doc.vpm);
     }
     // Brush outline, and the Shift+click line it would draw.
     let tool = app.pixel.tool;
@@ -472,13 +500,24 @@ fn show_focused(app: &mut App, ui: &mut Ui, full: Rect, pane: usize) {
                 }
             }
         }
-        if (0..w as i32).contains(&at[0]) && (0..h as i32).contains(&at[1]) {
+        if tool == Tool::Ruler {
+            // The pixel corner the ruler snaps to.
+            let q = img_rect.min + vec2(((p.x - img_rect.min.x) / zoom).round(), ((p.y - img_rect.min.y) / zoom).round()) * zoom;
+            painter.circle_stroke(q, 4.0, Stroke::new(2.5, Color32::from_black_alpha(170)));
+            painter.circle_stroke(q, 4.0, Stroke::new(1.2, Color32::from_rgb(0xff, 0xd0, 0x40)));
+        } else if (0..w as i32).contains(&at[0]) && (0..h as i32).contains(&at[1]) {
             painter.rect_stroke(px_rect(at[0], at[1]), 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
         }
         let _ = cells;
     }
     // Caption.
-    let info = format!("{} · {}×{} · {}%", stack.patch.describe(), w, h, (zoom * 100.0).round());
+    let mut info = format!("{} · {}×{} · {}%", stack.patch.describe(), w, h, (zoom * 100.0).round());
+    if let Some(f) = &app.pixel.floating {
+        let [x0, y0, x1, y1] = f.bx.rect;
+        info += &format!(" · floating {}×{} at {}, {}", (x1 - x0).abs().round(), (y1 - y0).abs().round(), x0.min(x1).round(), y0.min(y1).round());
+    } else if let Some(s) = &app.pixel.sel {
+        info += &sel_caption(s, w, h);
+    }
     painter.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, info, FontId::proportional(theme::FONT_SM), theme::TEXT_DIM);
     if let Some(l) = stack.layers.get(stack.active).filter(|l| !l.visible) {
         painter.text(rect.center_top() + vec2(0.0, 12.0), Align2::CENTER_TOP, format!("{} is hidden", l.name), FontId::proportional(theme::FONT_MD), Color32::from_rgb(0xF0, 0xB4, 0x29));
@@ -850,6 +889,10 @@ pub(crate) fn set_layer(app: &mut App, px: Arc<Vec<Px>>) {
 
 pub(crate) fn press(app: &mut App, at: [i32; 2], atf: [f32; 2], b: PointerButton, mods: egui::Modifiers) {
     let tool = app.pixel.tool;
+    if tool == Tool::Ruler {
+        ruler_press(app, atf, b);
+        return;
+    }
     let colour = |app: &App| {
         let c = if b == PointerButton::Secondary { app.secondary } else { app.primary };
         c.to_u8()
@@ -903,7 +946,8 @@ pub(crate) fn press(app: &mut App, at: [i32; 2], atf: [f32; 2], b: PointerButton
         Tool::Fill => {
             app.checkpoint("Fill");
             let c = colour(app);
-            let contiguous = app.pixel.contiguous;
+            // Shift flips Contiguous / Every match for this click.
+            let contiguous = app.pixel.contiguous != mods.shift;
             let sample = if app.pixel.fill_all { app.pixel_stack().map(|s| s.composite()) } else { None };
             let forward = b == PointerButton::Primary;
             paint(app, true, Mark { forward, ..Mark::plain() }, |cv| cv.fill(at[0], at[1], c, contiguous, sample.as_deref()));
@@ -933,7 +977,7 @@ pub(crate) fn press(app: &mut App, at: [i32; 2], atf: [f32; 2], b: PointerButton
                 }
             }
         }
-        Tool::Picker => {}
+        Tool::Picker | Tool::Ruler => {}
     }
 }
 
@@ -982,6 +1026,10 @@ fn pick(app: &mut App, at: [i32; 2], b: PointerButton) {
 }
 
 pub(crate) fn drag_to(app: &mut App, at: [i32; 2], atf: [f32; 2], mods: egui::Modifiers) {
+    if let Drag::Ruler { end, grab, orig } = app.pixel.drag {
+        ruler_drag(app, end, grab, orig, atf, mods.shift);
+        return;
+    }
     let tool = app.pixel.tool;
     let size = app.pixel.size;
     let filled = app.pixel.filled;
@@ -1175,7 +1223,9 @@ pub fn key(app: &mut App, p: Press) -> bool {
         // Esc stops what's under way, then deselects; it never leaves the
         // mode (Shift+Tab or the Model button does).
         Key::Escape => {
-            if !matches!(app.pixel.drag, Drag::None) {
+            if app.pixel.tool == Tool::Ruler && app.pixel.ruler.is_some() && matches!(app.pixel.drag, Drag::None) {
+                app.pixel.ruler = None;
+            } else if !matches!(app.pixel.drag, Drag::None) {
                 release(app);
             } else if app.pixel.floating.is_some() {
                 cancel_floating(app);
@@ -1202,7 +1252,7 @@ pub fn cmd_enabled(app: &App, c: PixelCmd) -> bool {
     let (sel, fl, idle) = (app.pixel.sel.is_some(), app.pixel.floating.is_some(), matches!(app.pixel.drag, Drag::None));
     // While an effect is set up only the view can change.
     if app.pixel.fx.is_some() {
-        return matches!(c, P::Fit | P::Grid | P::Underlay);
+        return matches!(c, P::Fit | P::Grid | P::Underlay | P::DepthShade);
     }
     match c {
         P::Effect(_) => idle && s.layers.get(s.active).is_some_and(|l| l.visible),
@@ -1279,6 +1329,7 @@ pub fn run(app: &mut App, c: PixelCmd) {
         P::Fit => app.pixel.fit = true,
         P::Grid => app.settings.pixel_grid = !app.settings.pixel_grid,
         P::Underlay => app.settings.pixel_underlay = !app.settings.pixel_underlay,
+        P::DepthShade => app.settings.pixel_depth_shade = !app.settings.pixel_depth_shade,
         P::Effect(f) => super::pixel_fx::open(app, f),
     }
 }
@@ -1926,4 +1977,129 @@ mod tests {
         stroke(&mut Canvas::new(&mut px, 4, 4), &pts, &mut trail, &base, 1, false, c);
         assert_eq!(px.iter().filter(|p| p[3] > 0).count(), 5);
     }
+}
+
+/// A small dark tag beside the pointer (a selection's size while dragging).
+fn size_tag(painter: &egui::Painter, p: Pos2, text: String) {
+    let g = painter.layout_no_wrap(text, FontId::proportional(theme::FONT_SM), theme::TEXT);
+    let r = Rect::from_min_size(p + vec2(14.0, 10.0), g.size() + vec2(10.0, 6.0));
+    painter.rect_filled(r, 4.0, Color32::from_black_alpha(190));
+    painter.galley(r.min + vec2(5.0, 3.0), g, theme::TEXT);
+}
+
+/// " · selection 12×8 at 3, 4" for the caption.
+fn sel_caption(s: &crate::pixel::Sel, w: u32, h: u32) -> String {
+    let r = s.r.clip(w, h);
+    format!(" · selection {}×{} at {}, {}", r.width(), r.height(), r.x0, r.y0)
+}
+
+// ---------------------------------------------------------------------------
+// Ruler
+// ---------------------------------------------------------------------------
+
+/// How close (screen points) a press must be to grab an end or the line.
+const RULER_GRAB: f32 = 8.0;
+
+/// What a press at `p` (canvas units) picks up on the ruler: an end, or
+/// the line (None inside Some).
+fn ruler_hit(r: &[[f32; 2]; 2], p: [f32; 2], zoom: f32) -> Option<Option<usize>> {
+    let tol = RULER_GRAB / zoom;
+    let d = |a: [f32; 2]| (a[0] - p[0]).hypot(a[1] - p[1]);
+    if let Some(i) = (0..2).filter(|i| d(r[*i]) <= tol).min_by(|a, b| d(r[*a]).total_cmp(&d(r[*b]))) {
+        return Some(Some(i));
+    }
+    let (a, b) = (r[0], r[1]);
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    if len2 <= 0.0 {
+        return None;
+    }
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0);
+    (d([a[0] + ab[0] * t, a[1] + ab[1] * t]) <= tol).then_some(None)
+}
+
+fn ruler_press(app: &mut App, atf: [f32; 2], b: PointerButton) {
+    if b == PointerButton::Secondary {
+        app.pixel.ruler = None;
+        return;
+    }
+    if let Some(r) = app.pixel.ruler {
+        if let Some(end) = ruler_hit(&r, atf, app.pixel.zoom) {
+            app.pixel.drag = Drag::Ruler { end, grab: atf, orig: r };
+            return;
+        }
+    }
+    let p = [atf[0].round(), atf[1].round()];
+    app.pixel.ruler = Some([p, p]);
+    app.pixel.drag = Drag::Ruler { end: Some(1), grab: atf, orig: [p, p] };
+}
+
+fn ruler_drag(app: &mut App, end: Option<usize>, grab: [f32; 2], orig: [[f32; 2]; 2], atf: [f32; 2], shift: bool) {
+    let mut r = orig;
+    match end {
+        Some(i) => {
+            let other = orig[1 - i];
+            let mut p = [atf[0].round(), atf[1].round()];
+            if shift {
+                // 45° steps from the other end.
+                let (dx, dy) = (p[0] - other[0], p[1] - other[1]);
+                let step = std::f32::consts::FRAC_PI_4;
+                let a = (dy.atan2(dx) / step).round() * step;
+                let len = dx.hypot(dy);
+                let (c, s) = (a.cos(), a.sin());
+                p = if c.abs() < 1e-3 || s.abs() < 1e-3 {
+                    [other[0] + (c * len).round(), other[1] + (s * len).round()]
+                } else {
+                    // Diagonal: equal steps across and down.
+                    let n = (dx.abs().max(dy.abs())).round();
+                    [other[0] + n * c.signum(), other[1] + n * s.signum()]
+                };
+            }
+            r[i] = p;
+        }
+        None => {
+            let d = [(atf[0] - grab[0]).round(), (atf[1] - grab[1]).round()];
+            r = orig.map(|q| [q[0] + d[0], q[1] + d[1]]);
+        }
+    }
+    app.pixel.ruler = Some(r);
+}
+
+/// "12 × 5 px · 13 px · 22.6°" and the size in metres.
+fn ruler_text(r: &[[f32; 2]; 2], vpm: u32) -> String {
+    let (dx, dy) = (r[1][0] - r[0][0], r[1][1] - r[0][1]);
+    let len = dx.hypot(dy);
+    // Up the image is a positive angle.
+    let ang = (-dy).atan2(dx).to_degrees();
+    let len_s = if (len - len.round()).abs() < 0.05 { format!("{}", len.round()) } else { format!("{len:.1}") };
+    let m = |n: f32| crate::document::fmt_meters(n as f64 / vpm.max(1) as f64);
+    format!("{} × {} px · {len_s} px · {ang:.1}°\n{} × {} · {}", dx.abs(), dy.abs(), m(dx.abs()), m(dy.abs()), m(len))
+}
+
+/// Draw the ruler on the canvas.
+fn draw_ruler(painter: &egui::Painter, img_rect: Rect, zoom: f32, r: &[[f32; 2]; 2], vpm: u32) {
+    let to = |p: [f32; 2]| img_rect.min + vec2(p[0], p[1]) * zoom;
+    let (a, b) = (to(r[0]), to(r[1]));
+    let col = Color32::from_rgb(0xff, 0xd0, 0x40);
+    painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(170)));
+    painter.line_segment([a, b], Stroke::new(1.5, col));
+    // Ticks across the ends.
+    let dir = (b - a).normalized();
+    let n = if dir.length() > 0.0 { vec2(-dir.y, dir.x) } else { vec2(0.0, 1.0) };
+    for p in [a, b] {
+        painter.line_segment([p - n * 7.0, p + n * 7.0], Stroke::new(3.0, Color32::from_black_alpha(170)));
+        painter.line_segment([p - n * 7.0, p + n * 7.0], Stroke::new(1.5, col));
+        painter.circle_filled(p, 2.5, col);
+    }
+    if r[0] == r[1] {
+        return;
+    }
+    let g = painter.layout(ruler_text(r, vpm), FontId::proportional(theme::FONT_SM), theme::TEXT, f32::INFINITY);
+    // Beside the middle, off the line.
+    let mid = a + (b - a) * 0.5;
+    let off = n * (12.0 + g.size().y * 0.5 + g.size().x * 0.5 * n.x.abs());
+    let off = if off.y > 0.0 { -off } else { off };
+    let rect = Rect::from_center_size(mid + off, g.size() + vec2(10.0, 6.0));
+    painter.rect_filled(rect, 4.0, Color32::from_black_alpha(200));
+    painter.galley(rect.min + vec2(5.0, 3.0), g, theme::TEXT);
 }

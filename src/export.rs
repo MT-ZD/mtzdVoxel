@@ -630,7 +630,9 @@ pub fn build_files(doc: &Document, opts: &ExportOptions, stem: &str) -> Result<(
     } else {
         for o in &objs {
             let (lo, hi) = o.world_bounds().unwrap_or((IVec3::ZERO, IVec3::ZERO));
-            let mut g = Group { name: o.name.clone(), pivot: pivot_of(opts.pivot, lo, hi), solids: Vec::new(), planes: Vec::new() };
+            // A custom origin set in the app wins over the export setting.
+            let pivot = o.world_pivot().unwrap_or_else(|| pivot_of(opts.pivot, lo, hi));
+            let mut g = Group { name: o.name.clone(), pivot, solids: Vec::new(), planes: Vec::new() };
             object_quads(o, opts, &mut g.solids, &mut g.planes);
             groups.push(g);
         }

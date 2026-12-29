@@ -21,7 +21,7 @@
 //! wmove X Y Z | wclick X Y Z | wdrag X1 Y1 Z1 X2 Y2 Z2 [steps]
 //! mods shift alt ctrl | mods none    (held for following pointer events)
 //! key NAME [ctrl] [shift] [alt] | type TEXT
-//! shot out.png | dump | voxels   (state / every voxel and painted face)
+//! shot out.png | dump | voxels   (state / every voxel and painted face, with colours)
 //! paintfaces on|off | axis plane auto|x|y|z | axis sketch x|y|z (same as the keys)
 //! editsketch [ID]          enter sketch mode on a sketch (default: the first)
 //! ```
@@ -425,11 +425,11 @@ impl Session {
             "voxels" => {
                 for o in &self.app.doc.objects {
                     let mut v = Vec::new();
-                    o.vol.for_each(|p, _| v.push((p + o.offset).to_array()));
+                    o.vol.for_each(|p, c| v.push(((p + o.offset).to_array(), format!("{c:08x}"))));
                     v.sort();
                     println!("  #{} voxels {:?}", o.id, v);
                     let mut f = Vec::new();
-                    o.vol.for_each_face(|p, d, _| f.push(((p + o.offset).to_array(), d)));
+                    o.vol.for_each_face(|p, d, c| f.push(((p + o.offset).to_array(), d, format!("{c:08x}"))));
                     if !f.is_empty() {
                         println!("  #{} painted faces {:?}", o.id, f);
                     }

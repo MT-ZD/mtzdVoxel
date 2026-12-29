@@ -65,6 +65,8 @@ struct ObjJson {
     visible: bool,
     locked: bool,
     offset: [i32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pivot: Option<[f32; 3]>,
 }
 
 pub fn is_native(p: &Path) -> bool {
@@ -177,7 +179,7 @@ pub fn save(doc: &Document, path: &Path, preview: Option<&[u8]>) -> Result<(), S
             version: 1,
             vpm: doc.vpm,
             next_id: doc.next_id,
-            objects: doc.objects.iter().map(|o| ObjJson { id: o.id, name: o.name.clone(), visible: o.visible, locked: o.locked, offset: o.offset.to_array() }).collect(),
+            objects: doc.objects.iter().map(|o| ObjJson { id: o.id, name: o.name.clone(), visible: o.visible, locked: o.locked, offset: o.offset.to_array(), pivot: o.pivot.map(|p| p.to_array()) }).collect(),
             sketches: doc.sketches.clone(),
             palette: doc.palette.clone(),
             reference: doc.reference,
@@ -241,7 +243,7 @@ pub fn load(path: &Path) -> Result<Document, String> {
     let mut doc = Document { vpm: meta.vpm.clamp(1, 1024), objects: Vec::new(), sketches: meta.sketches, palette: meta.palette, next_id: meta.next_id, reference: meta.reference, pixel: Vec::new(), pixel_tabs: meta.pixel_tabs.unwrap_or_default() };
     for o in meta.objects {
         let vol = decode_volume(&read(&format!("objects/{}.bin", o.id))?)?;
-        doc.objects.push(Object { id: o.id, name: o.name, visible: o.visible, locked: o.locked, offset: IVec3::from_array(o.offset), vol });
+        doc.objects.push(Object { id: o.id, name: o.name, visible: o.visible, locked: o.locked, offset: IVec3::from_array(o.offset), vol, pivot: o.pivot.map(glam::Vec3::from_array) });
     }
     // Layer stacks; one that doesn't read back whole is dropped (the model
     // has its flattened result anyway).
@@ -292,6 +294,7 @@ mod tests {
         let mut doc = Document::new(24);
         let o = &mut doc.objects[0];
         o.offset = IVec3::new(3, 0, -2);
+        o.pivot = Some(glam::Vec3::new(0.5, 0.0, -1.5));
         for i in -40..40 {
             o.vol.set(IVec3::new(i, i / 3, -i), rgb(i as u8, 10, 200));
         }
@@ -306,6 +309,7 @@ mod tests {
         assert_eq!(back.sketches, doc.sketches);
         let (a, b) = (&doc.objects[0], &back.objects[0]);
         assert_eq!(a.offset, b.offset);
+        assert_eq!(a.pivot, b.pivot);
         assert_eq!(a.vol.voxel_count(), b.vol.voxel_count());
         assert_eq!(b.vol.plane_count(), 1);
         assert_eq!(b.vol.face_color(IVec3::new(3, 1, -3), 5), rgb(1, 2, 3));

@@ -126,6 +126,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         2 => section(ui, labels, "Shapes", false),
                         5 => section(ui, labels, "Fill & pick", false),
                         7 => section(ui, labels, "Select", false),
+                        10 => section(ui, labels, "Measure", false),
                         _ => {}
                     }
                     let key = format!("{:?}", t.key());
@@ -168,6 +169,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             section(ui, labels, "Voxels", false);
             simple(ui, app, Tool::Build);
             simple(ui, app, Tool::BuildUp);
+            simple(ui, app, Tool::QuickSketch);
             simple(ui, app, Tool::Erase);
             section(ui, labels, "Colour", false);
             simple(ui, app, Tool::Paint);

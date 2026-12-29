@@ -31,6 +31,14 @@ pub enum Cmd {
     Duplicate,
     Delete,
     MergeObjects,
+    SetOrigin,
+    SetOriginBottom,
+    ClearOrigin,
+    SeparateVoxels,
+    CopyVoxelsToObject,
+    SplitLooseParts,
+    SelectStray,
+    DeleteStray,
     ToggleHidden,
     ToggleLocked,
     Rename,
@@ -58,6 +66,7 @@ pub enum Cmd {
     ToggleGrid,
     ToggleEdges,
     ToggleXray,
+    ToggleStray,
     /// Model ⇄ Pixel mode.
     ToggleMode,
     /// Paint the side of the object facing the camera as one image.
@@ -115,17 +124,18 @@ pub enum PixelCmd {
     Fit,
     Grid,
     Underlay,
+    DepthShade,
     /// Colour adjustment or effect, previewed live (see ui::pixel_fx).
     Effect(crate::fx::Fx),
 }
 
 impl PixelCmd {
-    pub const ALL: [PixelCmd; 36] = {
+    pub const ALL: [PixelCmd; 37] = {
         use crate::fx::Fx as F;
         use PixelCmd::*;
         [
             Cut, Copy, Paste, Clear, SelectAll, Deselect, Reselect, Invert, FlipH, FlipV, RotateCw, RotateCcw, Rotate180, ShiftLeft, ShiftRight, ShiftUp, ShiftDown, Transform, Apply, Cancel, NewLayer, DuplicateLayer, DeleteLayer, MergeDown,
-            Flatten, Fit, Grid, Underlay, Effect(F::ReplaceColour), Effect(F::Invert), Effect(F::BrightnessContrast), Effect(F::HueSaturation), Effect(F::Posterize), Effect(F::Outline),
+            Flatten, Fit, Grid, Underlay, DepthShade, Effect(F::ReplaceColour), Effect(F::Invert), Effect(F::BrightnessContrast), Effect(F::HueSaturation), Effect(F::Posterize), Effect(F::Outline),
             Effect(F::Despeckle), Effect(F::SnapToPalette),
         ]
     };
@@ -200,10 +210,11 @@ pub fn tool_by_name(name: &str) -> Option<Tool> {
 }
 
 impl Cmd {
-    pub const TOOLS: [Cmd; 14] = [
+    pub const TOOLS: [Cmd; 15] = [
         Cmd::Tool(Tool::Select),
         Cmd::Tool(Tool::Build),
         Cmd::Tool(Tool::BuildUp),
+        Cmd::Tool(Tool::QuickSketch),
         Cmd::Tool(Tool::Erase),
         Cmd::Tool(Tool::Paint),
         Cmd::Tool(Tool::Fill),
@@ -223,11 +234,11 @@ impl Cmd {
     pub fn all() -> Vec<Cmd> {
         use Cmd::*;
         let mut v = vec![
-            New, Open, Save, SaveAs, Export, QuickExport, CloseTab, NextTab, PrevTab, Quit, Undo, Redo, Preferences, NewObject, Duplicate, Delete, MergeObjects, ToggleHidden, ToggleLocked, Rename, FlipX, FlipY, FlipZ, RotateX, RotateY,
+            New, Open, Save, SaveAs, Export, QuickExport, CloseTab, NextTab, PrevTab, Quit, Undo, Redo, Preferences, NewObject, Duplicate, Delete, MergeObjects, SetOrigin, SetOriginBottom, ClearOrigin, SeparateVoxels, CopyVoxelsToObject, SplitLooseParts, SelectStray, DeleteStray, ToggleHidden, ToggleLocked, Rename, FlipX, FlipY, FlipZ, RotateX, RotateY,
             RotateZ, DropToGround, Hollow, ClearObject, NewSketch, FinishSketch, ApplyExtrude, DeleteSketch, ToggleConstruction, FrameAll, FrameSelection,
         ];
         v.extend(Cmd::VIEWS.map(View));
-        v.extend([Grab, RotateModal, BoxSelect, ToolPie, ToggleOrtho, ToggleGrid, ToggleEdges, ToggleXray, ToggleReference, ToggleStudio, ToggleMode, ProjectSide, SwapColors, BrushBigger, BrushSmaller, MirrorX, MirrorZ, Palette, Shortcuts, CheckUpdates, About]);
+        v.extend([Grab, RotateModal, BoxSelect, ToolPie, ToggleOrtho, ToggleGrid, ToggleEdges, ToggleXray, ToggleStray, ToggleReference, ToggleStudio, ToggleMode, ProjectSide, SwapColors, BrushBigger, BrushSmaller, MirrorX, MirrorZ, Palette, Shortcuts, CheckUpdates, About]);
         v.extend(Cmd::TOOLS);
         v.extend(PixelCmd::ALL.map(Pixel));
         v
@@ -252,6 +263,14 @@ impl Cmd {
             Duplicate => "clone, copy object",
             Delete => "remove object, trash",
             MergeObjects => "combine, join, union",
+            SetOrigin | SetOriginBottom => "origin, pivot, anchor, set origin, origin to selection, hinge",
+            ClearOrigin => "reset origin, remove pivot",
+            SeparateVoxels => "rip, split, detach, extract, break off, separate, new object from selection",
+            CopyVoxelsToObject => "copy to object, duplicate voxels, new object from selection",
+            SelectStray => "stray, floating, loose voxels, orphan, slip, cleanup, find lonely voxels",
+            DeleteStray => "stray, floating, loose voxels, orphan, slip, cleanup, remove lonely voxels",
+            ToggleStray => "stray, floating, loose voxels, highlight, cleanup",
+            SplitLooseParts => "separate by loose parts, split, islands, disconnected, pieces, break apart, explode",
             ToggleHidden => "visibility, hide, show, eye",
             ToggleLocked => "lock, unlock, protect",
             Rename => "name, label",
@@ -294,6 +313,7 @@ impl Cmd {
                 crate::app::Tool::Paint => "colour, color, recolour, brush",
                 crate::app::Tool::Fill => "paint bucket, bucket fill, flood",
                 crate::app::Tool::BuildUp => "extrude face, push pull, grow, raise, layer, thicken",
+                crate::app::Tool::QuickSketch => "quick sketch, rectangle, box, block, push pull, extrude, raise, dig, pocket",
                 crate::app::Tool::Picker => "eyedropper, colour picker, color picker, sample, pipette",
                 crate::app::Tool::Plane => "quad, card, sheet, leaf, foliage, zero thickness",
                 crate::app::Tool::SketchSelect => "edit sketch, move shape, resize, handles, cad",
@@ -316,6 +336,7 @@ impl Cmd {
                 PixelCmd::Fit => "zoom to fit, whole canvas",
                 PixelCmd::Grid => "pixel grid",
                 PixelCmd::Underlay => "voxel colours, background, under",
+                PixelCmd::DepthShade => "projection depth, shading, steps, overlay",
                 PixelCmd::Effect(f) => match f {
                     crate::fx::Fx::ReplaceColour => "recolour, recolor, swap colour, change color, filter",
                     crate::fx::Fx::Invert => "negative, invert colors, filter",
@@ -356,6 +377,14 @@ impl Cmd {
             Duplicate => m("Duplicate", icon::COPY_SIMPLE, &[ks!(CMD, J)], C::Object, Canvas),
             Delete => m("Delete Object", icon::TRASH, &[ks!(NONE, Delete)], C::Object, Canvas),
             MergeObjects => m("Merge Selected Objects", icon::STACK_SIMPLE, &[ks!(CMD_SHIFT, E)], C::Object, Canvas),
+            SetOrigin => m("Set Origin to Selection", icon::CROSSHAIR, &[ks!(CMD_ALT, O)], C::Object, Canvas),
+            SetOriginBottom => m("Set Origin to Selection Bottom", icon::ALIGN_BOTTOM_SIMPLE, &[], C::Object, Canvas),
+            ClearOrigin => m("Clear Origin", icon::CROSSHAIR_SIMPLE, &[], C::Object, Canvas),
+            SeparateVoxels => m("Separate Selected Voxels", icon::SCISSORS, &[ks!(SHIFT, P)], C::Object, Canvas),
+            CopyVoxelsToObject => m("Copy Selected Voxels to New Object", icon::COPY, &[ks!(CMD_SHIFT, P)], C::Object, Canvas),
+            SelectStray => m("Select Stray Voxels", icon::CROSSHAIR, &[], C::Object, Canvas),
+            DeleteStray => m("Delete Stray Voxels", icon::BROOM, &[], C::Object, Canvas),
+            SplitLooseParts => m("Split Loose Parts", icon::PUZZLE_PIECE, &[ks!(ALT, P)], C::Object, Canvas),
             ToggleHidden => m("Show / Hide Object", icon::EYE, &[ks!(NONE, H)], C::Object, Canvas),
             ToggleLocked => m("Lock / Unlock Object", icon::LOCK_SIMPLE, &[ks!(CMD, L)], C::Object, Canvas),
             Rename => m("Rename Object", icon::PENCIL_SIMPLE_LINE, &[ks!(NONE, F2)], C::Object, Canvas),
@@ -391,6 +420,7 @@ impl Cmd {
             ToggleOrtho => m("Orthographic", icon::CUBE_FOCUS, &[ks!(NONE, Num5)], C::View, Canvas),
             ToggleGrid => m("Show Grid", icon::GRID_FOUR, &[ks!(SHIFT, G)], C::View, Canvas),
             ToggleEdges => m("Show Voxel Edges", icon::GRID_NINE, &[ks!(SHIFT, W)], C::View, Canvas),
+            ToggleStray => m("Highlight Stray Voxels", icon::CROSSHAIR, &[], C::View, Canvas),
             ToggleXray => m("X-ray", icon::CUBE_TRANSPARENT, &[ks!(NONE, Z)], C::View, Canvas),
             ToggleMode => m("Pixel Mode", icon::CHECKERBOARD, &[ks!(SHIFT, Tab)], C::View, Canvas),
             ProjectSide => m("Paint Whole Side (Projection)", icon::PROJECTOR_SCREEN, &[], C::View, Canvas),
@@ -443,6 +473,7 @@ impl Cmd {
                     P::Fit => ("Fit on Screen", icon::ARROWS_OUT, &[ks!(CMD, Num0)]),
                     P::Grid => ("Pixel Grid", icon::GRID_FOUR, &[ks!(CMD, Quote)]),
                     P::Underlay => ("Show Voxel Colours", icon::CUBE_TRANSPARENT, &[]),
+                    P::DepthShade => ("Shade Projection Depth", icon::STACK, &[]),
                     P::Effect(f) => {
                         use crate::fx::Fx as F;
                         let (label, glyph, keys): (&'static str, &'static str, &'static [KeyboardShortcut]) = match f {
@@ -469,6 +500,7 @@ impl Cmd {
                     crate::app::Tool::Paint => &[ks!(NONE, P)],
                     crate::app::Tool::Fill => &[ks!(NONE, K)],
                     crate::app::Tool::BuildUp => &[ks!(NONE, U)],
+                    crate::app::Tool::QuickSketch => &[ks!(NONE, S)],
                     crate::app::Tool::Picker => &[ks!(NONE, I)],
                     crate::app::Tool::Plane => &[ks!(NONE, L)],
                     // V inside sketch mode (see ui::App::sketch_key).
@@ -510,7 +542,11 @@ impl Cmd {
             QuickExport => app.ui.export.last_path.is_some(),
             Duplicate | Delete | ToggleHidden | ToggleLocked | Rename => has_obj,
             MergeObjects => app.selected.len() > 1,
-            FlipX | FlipY | FlipZ | RotateX | RotateY | RotateZ | DropToGround | Hollow | ClearObject => editable && has_voxels,
+            SelectStray | DeleteStray => !app.stray_voxels().is_empty(),
+            SeparateVoxels | CopyVoxelsToObject => !app.live_voxel_selection().is_empty(),
+            SetOrigin | SetOriginBottom => (app.select_voxels && !app.live_voxel_selection().is_empty()) || editable && has_voxels,
+            ClearOrigin => app.selected.iter().any(|id| app.doc.get(*id).is_some_and(|o| o.pivot.is_some())),
+            FlipX | FlipY | FlipZ | RotateX | RotateY | RotateZ | DropToGround | Hollow | ClearObject | SplitLooseParts => editable && has_voxels,
             FinishSketch | DeleteSketch | ToggleConstruction => sketch.is_some(),
             ApplyExtrude => sketch.is_some_and(|s| s.has_profile()),
             CheckUpdates => crate::update::supported(),
@@ -531,6 +567,7 @@ impl Cmd {
             Cmd::ToggleGrid => Some(app.ui.show_grid),
             Cmd::ToggleEdges => Some(app.ui.show_edges),
             Cmd::ToggleXray => Some(app.ui.xray),
+            Cmd::ToggleStray => Some(app.settings.stray_highlight),
             Cmd::ToggleMode => Some(app.mode == crate::pixel::Mode::Pixel),
             Cmd::ToggleReference => Some(app.doc.reference.visible),
             Cmd::MirrorX => Some(app.brush.mirror[0]),
@@ -538,6 +575,7 @@ impl Cmd {
             Cmd::Tool(t) => Some(app.tool == t),
             Cmd::Pixel(PixelCmd::Grid) => Some(app.settings.pixel_grid),
             Cmd::Pixel(PixelCmd::Underlay) => Some(app.settings.pixel_underlay),
+            Cmd::Pixel(PixelCmd::DepthShade) => Some(app.settings.pixel_depth_shade),
             _ => None,
         }
     }
@@ -548,7 +586,7 @@ impl Cmd {
             return;
         }
         match self {
-            New => app.ui.new_doc.open = true,
+            New => app.ui.welcome_open = true,
             Open => app.guarded(crate::session::Guarded::Open(None)),
             Save => app.save(false),
             SaveAs => app.save(true),
@@ -567,6 +605,14 @@ impl Cmd {
             Delete if app.ref_selected && app.tool == crate::app::Tool::Select => app.notify("The size reference can't be deleted; Shift+H hides it"),
             Delete => app.delete_objects(),
             MergeObjects => app.merge_objects(),
+            SetOrigin => app.set_origin(false),
+            SetOriginBottom => app.set_origin(true),
+            ClearOrigin => app.clear_origin(),
+            SeparateVoxels => app.separate_voxels(false),
+            CopyVoxelsToObject => app.separate_voxels(true),
+            SplitLooseParts => app.split_loose_parts(),
+            SelectStray => app.select_stray(),
+            DeleteStray => app.delete_stray(),
             ToggleHidden => {
                 if let Some(id) = app.active_id() {
                     app.toggle_visible(id)
@@ -594,11 +640,11 @@ impl Cmd {
                     RotateY => ("Rotate Z", 1, true),
                     _ => ("Rotate Y", 2, true),
                 };
-                let f = move |v: &crate::voxel::Volume| if rotate { crate::tools::rotate90(v, axis) } else { crate::tools::flip(v, axis) };
+                let t = if rotate { crate::tools::Turn::Rotate(axis, 1) } else { crate::tools::Turn::Flip(axis) };
                 if app.transforms_voxels() {
-                    app.transform_voxels(label, f);
+                    app.transform_voxels(label, move |v| t.apply(v));
                 } else {
-                    app.transform_objects(label, f);
+                    app.turn_objects(label, t);
                 }
             }
             DropToGround => app.drop_to_ground(),
@@ -626,6 +672,7 @@ impl Cmd {
             ToggleGrid => app.ui.show_grid = !app.ui.show_grid,
             ToggleEdges => app.ui.show_edges = !app.ui.show_edges,
             ToggleXray => app.ui.xray = !app.ui.xray,
+            ToggleStray => app.settings.stray_highlight = !app.settings.stray_highlight,
             ToggleMode => app.toggle_mode(),
             ProjectSide => {
                 // The selected object, else the one under the pointer, else the only one.

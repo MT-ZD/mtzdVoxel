@@ -226,6 +226,13 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                 0.0,
             );
         });
+        widgets::prop_row(ui, "Stray voxels", |ui| {
+            widgets::tip(ui.checkbox(&mut s.stray_highlight, "Highlight"), "Mark tiny loose bits away from the rest of an object (e.g. a slip of the brush) so they're easy to find and delete", None);
+            ui.add_enabled_ui(s.stray_highlight, |ui| {
+                ui.label("up to");
+                widgets::segmented(ui, &mut s.stray_size, &[(1, "1"), (2, "2"), (4, "4"), (8, "8"), (16, "16")]);
+            });
+        });
         widgets::prop_row(ui, "Backup", |ui| {
             widgets::tip(ui.checkbox(&mut s.keep_backup, "Keep the previous version"), "Saving keeps the file it replaces as NAME.mvox~ next to it", None);
         });

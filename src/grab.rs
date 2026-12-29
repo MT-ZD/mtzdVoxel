@@ -126,7 +126,12 @@ impl App {
             .filter_map(|(id, _)| self.doc.get(*id).and_then(|o| o.world_bounds()))
             .fold(None, |acc: Option<(IVec3, IVec3)>, (a, b)| Some(acc.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
             .unwrap_or((IVec3::ZERO, IVec3::ZERO));
-        Some((Target::Objects(objs), (lo + hi).as_vec3() * 0.5))
+        // One object with a custom origin: the gizmo (and turning) sits there.
+        let centre = match objs.as_slice() {
+            [(id, _)] => self.doc.get(*id).and_then(|o| o.world_pivot()),
+            _ => None,
+        };
+        Some((Target::Objects(objs), centre.unwrap_or((lo + hi).as_vec3() * 0.5)))
     }
 
     /// Where the gizmo sits (None: nothing to move).
@@ -427,14 +432,8 @@ impl App {
     fn apply_rotate(&mut self, r: &Rotate, steps: i32) -> Vec<(u64, IVec3)> {
         self.doc = (*r.base).clone();
         let k = steps.rem_euclid(4);
-        let axis = r.axis;
-        let f = move |v: &crate::voxel::Volume| {
-            let mut v = v.clone();
-            for _ in 0..k {
-                v = crate::tools::rotate90(&v, axis);
-            }
-            v
-        };
+        let turn = crate::tools::Turn::Rotate(r.axis, k);
+        let f = move |v: &crate::voxel::Volume| turn.apply(v);
         match &r.target {
             Target::Voxels { cells, .. } => {
                 if k == 0 {
@@ -445,7 +444,7 @@ impl App {
             Target::Objects(objs) => {
                 for (id, _) in objs {
                     if let Some(o) = self.doc.get_mut(*id) {
-                        o.vol = f(&o.vol);
+                        o.transform(&turn);
                     }
                 }
                 Vec::new()

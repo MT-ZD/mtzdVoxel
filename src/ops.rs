@@ -99,6 +99,74 @@ impl App {
         }
     }
 
+    /// Rotate / flip the selected objects, about their custom origins.
+    pub fn turn_objects(&mut self, label: &str, t: crate::tools::Turn) {
+        let ids: Vec<u64> = self.selected.iter().copied().filter(|id| self.doc.get(*id).is_some_and(|o| !o.locked)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.checkpoint(label);
+        for id in ids {
+            if let Some(o) = self.doc.get_mut(id) {
+                o.transform(&t);
+            }
+        }
+    }
+
+    /// Put the origin of the objects holding the selected voxels (or, with
+    /// no voxel selection, of the selected objects) at the middle of the
+    /// selection, or the middle of its bottom face (`bottom`).
+    pub fn set_origin(&mut self, bottom: bool) {
+        let cells = if self.select_voxels { self.live_voxel_selection() } else { Vec::new() };
+        let (ids, lo, hi): (Vec<u64>, IVec3, IVec3) = if !cells.is_empty() {
+            let world = self.selection_world_cells(&cells, IVec3::ZERO);
+            let lo = world.iter().copied().reduce(IVec3::min).unwrap();
+            let hi = world.iter().copied().reduce(IVec3::max).unwrap() + 1;
+            let mut ids: Vec<u64> = cells.iter().map(|(id, _)| *id).collect();
+            ids.dedup();
+            (ids, lo, hi)
+        } else {
+            let ids: Vec<u64> = self.selected.iter().copied().filter(|id| self.doc.get(*id).is_some_and(|o| !o.vol.is_empty())).collect();
+            let Some((lo, hi)) = ids.iter().filter_map(|id| self.doc.get(*id)?.world_bounds()).reduce(|(a, b), (c, d)| (a.min(c), b.max(d))) else {
+                self.notify("Select voxels (or an object) to put the origin at");
+                return;
+            };
+            (ids, lo, hi)
+        };
+        let ids: Vec<u64> = ids.into_iter().filter(|id| self.doc.get(*id).is_some_and(|o| !o.locked)).collect();
+        if ids.is_empty() {
+            self.notify("The object is locked");
+            return;
+        }
+        let mut p = (lo + hi).as_vec3() * 0.5;
+        if bottom {
+            p.y = lo.y as f32;
+        }
+        self.checkpoint("Set Origin");
+        for id in &ids {
+            if let Some(o) = self.doc.get_mut(*id) {
+                o.pivot = Some(p - o.offset.as_vec3());
+            }
+        }
+        self.dirty = true;
+        let d = glam::Vec3::new(p.x, -p.z, p.y);
+        self.notify(format!("Origin set at {:.1}, {:.1}, {:.1}: exports and rotations use it", d.x, d.y, d.z));
+    }
+
+    pub fn clear_origin(&mut self) {
+        let ids: Vec<u64> = self.selected.iter().copied().filter(|id| self.doc.get(*id).is_some_and(|o| o.pivot.is_some() && !o.locked)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.checkpoint("Clear Origin");
+        for id in ids {
+            if let Some(o) = self.doc.get_mut(id) {
+                o.pivot = None;
+            }
+        }
+        self.notify("Origin cleared: exports use the pivot chosen in the export settings");
+    }
+
     /// Move the selected objects so they stand centred on the origin.
     pub fn drop_to_ground(&mut self) {
         let ids: Vec<u64> = self.selected.iter().copied().filter(|id| self.doc.get(*id).is_some_and(|o| !o.locked)).collect();

@@ -7,6 +7,8 @@ mod palette_io;
 mod patch;
 mod fx;
 mod pixel;
+mod quick_sketch;
+mod stray;
 mod axes;
 mod camera;
 mod color;

@@ -3,7 +3,7 @@
 //! sketches and the colour palette. Volumes share chunks through `Arc`, so
 //! cloning the document for undo is cheap.
 
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::sketch::Sketch;
@@ -111,11 +111,35 @@ pub struct Object {
     /// World position of the object's cell (0, 0, 0).
     pub offset: IVec3,
     pub vol: Volume,
+    /// Custom origin (pivot) in local voxel units, e.g. (2.5, 0, 2.5) for
+    /// the bottom centre of cell (2, 0, 2). Exports put the node there and
+    /// rotations turn about it; None uses the export's pivot setting.
+    pub pivot: Option<Vec3>,
 }
 
 impl Object {
     pub fn new(id: u64, name: impl Into<String>) -> Object {
-        Object { id, name: name.into(), visible: true, locked: false, offset: IVec3::ZERO, vol: Volume::default() }
+        Object { id, name: name.into(), visible: true, locked: false, offset: IVec3::ZERO, vol: Volume::default(), pivot: None }
+    }
+
+    /// The custom origin in world voxel units.
+    pub fn world_pivot(&self) -> Option<Vec3> {
+        self.pivot.map(|p| p + self.offset.as_vec3())
+    }
+
+    /// Replace the volume with `t(vol)` (a rotate / flip that keeps the
+    /// bounds' minimum corner, like `tools::rotate90`), turning about the
+    /// custom origin when there is one: `map` gives where a local point
+    /// lands, given the old bounds. The origin stays put in the world.
+    pub fn transform(&mut self, t: &crate::tools::Turn) {
+        let bounds = self.vol.bounds();
+        self.vol = t.apply(&self.vol);
+        let (Some(p), Some((lo, hi))) = (self.pivot, bounds) else { return };
+        let q = t.map_point(lo, hi, p);
+        let world = p + self.offset.as_vec3();
+        let d = p - q;
+        self.offset += IVec3::new(d.x.round() as i32, d.y.round() as i32, d.z.round() as i32);
+        self.pivot = Some(world - self.offset.as_vec3());
     }
 
     /// World bounds (min cell, max cell + 1).

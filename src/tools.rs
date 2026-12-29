@@ -4,7 +4,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use glam::{IVec2, IVec3};
+use glam::{IVec2, IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::voxel::{Color, PlaneKey, Volume};
@@ -256,12 +256,16 @@ pub fn flood_fill_faces(vol: &mut Volume, start: IVec3, dir: usize, color: Color
     region.len()
 }
 
-/// The connected same-coloured voxels at `start` (6-connected).
-pub fn fill_region(vol: &Volume, start: IVec3, limit: usize) -> Vec<IVec3> {
-    let target = vol.get(start);
+/// Contiguous voxel fill: the voxels on the model's surface that show the
+/// colour of face `dir` of `start` (their own colour or paint) on an
+/// exposed face, connected across the surface: through shared faces and
+/// edges, so it turns corners, but never through the hidden inside.
+pub fn fill_region(vol: &Volume, start: IVec3, dir: usize, limit: usize) -> Vec<IVec3> {
+    let target = vol.face_color(start, dir);
     if target >> 24 == 0 {
         return Vec::new();
     }
+    let shows = |p: IVec3| vol.solid(p) && crate::mesher::DIRS.iter().enumerate().any(|(d, n)| !vol.solid(p + *n) && vol.face_color(p, d) == target);
     let mut seen = HashSet::from([start]);
     let mut q = VecDeque::from([start]);
     let mut region = Vec::new();
@@ -270,28 +274,44 @@ pub fn fill_region(vol: &Volume, start: IVec3, limit: usize) -> Vec<IVec3> {
         if region.len() >= limit {
             break;
         }
-        for d in crate::mesher::DIRS {
-            let n = p + d;
-            if !seen.contains(&n) && vol.get(n) == target {
-                seen.insert(n);
-                q.push_back(n);
+        // Face and edge neighbours (18).
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let d = IVec3::new(x, y, z);
+                    let k = x.abs() + y.abs() + z.abs();
+                    if k == 0 || k == 3 {
+                        continue;
+                    }
+                    let n = p + d;
+                    if !seen.contains(&n) && shows(n) {
+                        seen.insert(n);
+                        q.push_back(n);
+                    }
+                }
             }
         }
     }
     region
 }
 
-/// Recolour the connected region of same-coloured voxels at `start`
-/// (6-connected). Returns the number recoloured.
-pub fn flood_fill(vol: &mut Volume, start: IVec3, color: Color, limit: usize) -> usize {
-    if vol.get(start) == color {
+/// Recolour `fill_region`: the colour shown on face `dir` of `start` turns
+/// into `color` on those voxels (their own colour and matching paint;
+/// faces painted other colours keep their paint). Returns the number of
+/// voxels changed.
+pub fn flood_fill(vol: &mut Volume, start: IVec3, dir: usize, color: Color, limit: usize) -> usize {
+    let target = vol.face_color(start, dir);
+    if target == color {
         return 0;
     }
-    let region = fill_region(vol, start, limit);
+    let region = fill_region(vol, start, dir, limit);
+    let mut n = 0;
     for p in &region {
-        vol.set(*p, color);
+        if recolour_voxel(vol, *p, target, color) {
+            n += 1;
+        }
     }
-    region.len()
+    n
 }
 
 /// The connected same-coloured plane cells on the grid line of `start`.
@@ -333,6 +353,111 @@ pub fn flood_fill_planes(vol: &mut Volume, start: PlaneKey, color: Color, limit:
     region.len()
 }
 
+/// Everything of one colour in a volume (replace colour).
+#[derive(Default)]
+pub struct Matches {
+    pub cells: Vec<IVec3>,
+    pub planes: Vec<PlaneKey>,
+    pub faces: Vec<(IVec3, usize)>,
+}
+
+impl Matches {
+    pub fn len(&self) -> usize {
+        self.cells.len() + self.planes.len() + self.faces.len()
+    }
+}
+
+/// The colour a fill at this hit would replace: the plane cell, or the
+/// colour shown on the clicked face (painted or the voxel's own).
+pub fn fill_target(vol: &Volume, cell: IVec3, dir: usize, plane: Option<PlaneKey>) -> Color {
+    match plane {
+        Some(k) => vol.plane(k),
+        None => vol.face_color(cell, dir),
+    }
+}
+
+/// Swap colour `from` for `to` on one voxel: its own colour if it is
+/// `from`, and any face painted `from`. Faces painted other colours keep
+/// their paint (recolouring a voxel would otherwise drop it).
+pub fn recolour_voxel(vol: &mut Volume, p: IVec3, from: Color, to: Color) -> bool {
+    let base = vol.get(p);
+    if base >> 24 == 0 {
+        return false;
+    }
+    let faces: [Color; 6] = std::array::from_fn(|d| vol.face_color(p, d));
+    let mut changed = false;
+    if base == from {
+        vol.set(p, to);
+        for (d, f) in faces.iter().enumerate() {
+            if *f != from {
+                vol.set_face(p, d, *f);
+            }
+        }
+        changed = true;
+    } else {
+        for (d, f) in faces.iter().enumerate() {
+            if *f == from {
+                changed |= vol.set_face(p, d, to);
+            }
+        }
+    }
+    changed
+}
+
+/// Whether voxel `p` shows `c` anywhere: its colour or a painted face.
+fn voxel_has(vol: &Volume, p: IVec3, base: Color, c: Color) -> bool {
+    base == c || (0..6).any(|d| vol.face_color(p, d) == c)
+}
+
+/// Every place showing `target`, connected or not: plane cells, plus
+/// voxels (or, with `faces`, the exposed faces of any side).
+pub fn colour_matches(vol: &Volume, target: Color, faces: bool, limit: usize) -> Matches {
+    let mut m = Matches::default();
+    if target >> 24 == 0 {
+        return m;
+    }
+    vol.for_each_plane(|k, c| {
+        if c == target && m.len() < limit {
+            m.planes.push(k);
+        }
+    });
+    vol.for_each(|p, c| {
+        if m.len() >= limit {
+            return;
+        }
+        if !faces {
+            if voxel_has(vol, p, c, target) {
+                m.cells.push(p);
+            }
+            return;
+        }
+        for (d, n) in crate::mesher::DIRS.iter().enumerate() {
+            if !vol.solid(p + *n) && vol.face_color(p, d) == target {
+                m.faces.push((p, d));
+            }
+        }
+    });
+    m
+}
+
+/// Replace colour: recolour every match of `target`. Returns the number changed.
+pub fn replace_colour(vol: &mut Volume, target: Color, faces: bool, color: Color, limit: usize) -> usize {
+    if target == color {
+        return 0;
+    }
+    let m = colour_matches(vol, target, faces, limit);
+    for p in &m.cells {
+        recolour_voxel(vol, *p, target, color);
+    }
+    for k in &m.planes {
+        vol.set_plane(*k, color);
+    }
+    for (p, d) in &m.faces {
+        vol.set_face(*p, *d, color);
+    }
+    m.len()
+}
+
 /// Rebuild a volume through a cell mapping (flip / rotate). Planes map
 /// through `plane_map`.
 /// Painted faces follow their voxel; `normal` maps face directions.
@@ -351,6 +476,60 @@ fn remap(vol: &Volume, cell: impl Fn(IVec3) -> IVec3, plane: impl Fn(PlaneKey) -
         }
     });
     out
+}
+
+/// A quarter turn or mirror of a whole volume, with the matching map for
+/// points (custom origins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// `n` quarter turns about `axis`, as `rotate90`.
+    Rotate(usize, i32),
+    Flip(usize),
+}
+
+impl Turn {
+    pub fn apply(&self, vol: &Volume) -> Volume {
+        match *self {
+            Turn::Flip(a) => flip(vol, a),
+            Turn::Rotate(a, n) => {
+                let mut v = vol.clone();
+                for _ in 0..n.rem_euclid(4) {
+                    v = rotate90(&v, a);
+                }
+                v
+            }
+        }
+    }
+
+    /// Where local point `p` (continuous voxel units) lands, for a volume
+    /// with bounds `lo..hi` before the turn.
+    pub fn map_point(&self, lo: IVec3, hi: IVec3, p: Vec3) -> Vec3 {
+        let (lo, hi) = (lo.as_vec3(), hi.as_vec3());
+        match *self {
+            Turn::Flip(a) => {
+                let mut q = p;
+                q[a] = lo[a] + hi[a] - p[a];
+                q
+            }
+            Turn::Rotate(axis, n) => {
+                let (a, b) = crate::mesher::tangents(axis);
+                let (mut p, mut hi) = (p, hi);
+                for _ in 0..n.rem_euclid(4) {
+                    // Same as rotate90's cells: (pa, pb) -> (-pb, pa), kept
+                    // at the minimum corner.
+                    let mut q = p;
+                    q[a] = lo[a] + (hi[b] - p[b]);
+                    q[b] = lo[b] + (p[a] - lo[a]);
+                    let mut h = hi;
+                    h[a] = lo[a] + (hi[b] - lo[b]);
+                    h[b] = lo[b] + (hi[a] - lo[a]);
+                    p = q;
+                    hi = h;
+                }
+                p
+            }
+        }
+    }
 }
 
 /// Mirror across the object's centre along `axis`.
@@ -474,10 +653,26 @@ mod tests {
             v.set(IVec3::new(x, 0, 0), rgb(1, 1, 1));
         }
         v.set(IVec3::new(5, 0, 0), rgb(1, 1, 1));
-        assert_eq!(flood_fill(&mut v, IVec3::ZERO, rgb(2, 2, 2), 1000), 4);
+        assert_eq!(flood_fill(&mut v, IVec3::ZERO, 2, rgb(2, 2, 2), 1000), 4);
         let f = flip(&v, 0);
         assert_eq!(f.get(IVec3::ZERO), rgb(1, 1, 1));
         assert_eq!(f.get(IVec3::new(5, 0, 0)), rgb(2, 2, 2));
+    }
+
+    #[test]
+    fn turns_map_points_like_cells() {
+        // A cell's centre maps to the centre of the cell it moves to.
+        let mut v = Volume::default();
+        v.set(IVec3::new(1, 2, 3), rgb(1, 1, 1));
+        v.set(IVec3::new(4, 2, 5), rgb(2, 2, 2));
+        v.set(IVec3::new(2, 6, 3), rgb(3, 3, 3));
+        let (lo, hi) = v.bounds().unwrap();
+        for t in [Turn::Rotate(0, 1), Turn::Rotate(1, 1), Turn::Rotate(2, 3), Turn::Rotate(1, 2), Turn::Flip(0), Turn::Flip(2)] {
+            let out = t.apply(&v);
+            let q = t.map_point(lo, hi, IVec3::new(4, 2, 5).as_vec3() + Vec3::splat(0.5));
+            let c = (q - Vec3::splat(0.5)).round().as_ivec3();
+            assert_eq!(out.get(c), rgb(2, 2, 2), "{t:?}");
+        }
     }
 
     #[test]
@@ -494,6 +689,66 @@ mod tests {
         assert_eq!(v.face_color(IVec3::new(0, 0, 0), 1), rgb(1, 1, 1));
         // The rest of the top in one fill: 12 faces minus the 2 painted.
         assert_eq!(flood_fill_faces(&mut v, IVec3::new(3, 0, 2), 2, rgb(0, 9, 0), 1000), 10);
+        // Replace colour reaches pieces that don't touch.
+        let mut w = Volume::default();
+        w.set(IVec3::ZERO, rgb(1, 1, 1));
+        w.set(IVec3::new(5, 0, 0), rgb(1, 1, 1));
+        w.set(IVec3::new(9, 0, 0), rgb(2, 2, 2));
+        assert_eq!(replace_colour(&mut w, rgb(1, 1, 1), false, rgb(3, 3, 3), 1000), 2);
+        assert_eq!(w.get(IVec3::new(5, 0, 0)), rgb(3, 3, 3));
+        assert_eq!(w.get(IVec3::new(9, 0, 0)), rgb(2, 2, 2));
+        // Painted faces of other colours survive a voxel replace; faces
+        // painted the colour change with it.
+        let mut u = Volume::default();
+        u.set(IVec3::ZERO, rgb(5, 5, 5));
+        u.set(IVec3::X, rgb(5, 5, 5));
+        u.set(IVec3::new(4, 0, 0), rgb(6, 6, 6));
+        u.set_face(IVec3::ZERO, 2, rgb(7, 7, 7));
+        u.set_face(IVec3::new(4, 0, 0), 2, rgb(5, 5, 5));
+        assert_eq!(replace_colour(&mut u, rgb(5, 5, 5), false, rgb(8, 8, 8), 1000), 3);
+        assert_eq!(u.get(IVec3::ZERO), rgb(8, 8, 8));
+        assert_eq!(u.face_color(IVec3::ZERO, 2), rgb(7, 7, 7), "other paint kept");
+        assert_eq!(u.face_color(IVec3::new(4, 0, 0), 2), rgb(8, 8, 8), "matching paint swapped");
+        assert_eq!(u.get(IVec3::new(4, 0, 0)), rgb(6, 6, 6));
+        // So does a contiguous voxel fill.
+        assert_eq!(flood_fill(&mut u, IVec3::ZERO, 3, rgb(9, 9, 9), 1000), 2);
+        assert_eq!(u.face_color(IVec3::ZERO, 2), rgb(7, 7, 7));
+        assert_eq!(u.face_color(IVec3::ZERO, 3), rgb(9, 9, 9));
+        // Clicking paint fills the connected paint, around corners, not
+        // the voxels' own colour under it.
+        let mut cube = Volume::default();
+        for x in 0..3 {
+            for y in 0..3 {
+                for z in 0..3 {
+                    cube.set(IVec3::new(x, y, z), rgb(1, 1, 1));
+                }
+            }
+        }
+        cube.set_face(IVec3::new(1, 2, 1), 2, rgb(4, 4, 4)); // top middle
+        cube.set_face(IVec3::new(2, 2, 1), 2, rgb(4, 4, 4)); // top edge
+        cube.set_face(IVec3::new(2, 2, 1), 0, rgb(4, 4, 4)); // around the corner (+X side)
+        cube.set_face(IVec3::new(2, 1, 1), 0, rgb(4, 4, 4));
+        cube.set_face(IVec3::new(0, 0, 0), 1, rgb(4, 4, 4)); // far away, not connected
+        assert_eq!(fill_region(&cube, IVec3::new(1, 2, 1), 2, 1000).len(), 3);
+        flood_fill(&mut cube, IVec3::new(1, 2, 1), 2, rgb(6, 6, 6), 1000);
+        assert_eq!(cube.face_color(IVec3::new(2, 1, 1), 0), rgb(6, 6, 6));
+        assert_eq!(cube.face_color(IVec3::new(0, 0, 0), 1), rgb(4, 4, 4));
+        assert_eq!(cube.get(IVec3::new(1, 2, 1)), rgb(1, 1, 1), "the colour under the paint stays");
+        // The inside doesn't connect two separate surfaces of one colour.
+        let mut h = Volume::default();
+        for x in 0..5 {
+            h.set(IVec3::new(x, 0, 0), rgb(1, 1, 1));
+        }
+        h.set_face(IVec3::new(2, 0, 0), 2, rgb(3, 3, 3));
+        h.set_face(IVec3::new(2, 0, 0), 3, rgb(3, 3, 3));
+        h.set_face(IVec3::new(2, 0, 0), 4, rgb(3, 3, 3));
+        h.set_face(IVec3::new(2, 0, 0), 5, rgb(3, 3, 3));
+        assert_eq!(fill_region(&h, IVec3::ZERO, 2, 1000).len(), 2, "a painted band splits the bar");
+        // Faces: only the sides showing the colour, on every piece.
+        w.set_face(IVec3::new(9, 0, 0), 2, rgb(3, 3, 3));
+        assert_eq!(replace_colour(&mut w, rgb(3, 3, 3), true, rgb(4, 4, 4), 1000), 6 + 6 + 1);
+        assert_eq!(w.face_color(IVec3::new(9, 0, 0), 2), rgb(4, 4, 4));
+        assert_eq!(w.face_color(IVec3::new(9, 0, 0), 3), rgb(2, 2, 2));
         assert_eq!(v.face_count(), 12);
         // Buried faces aren't paintable.
         v.set(IVec3::new(0, 1, 0), rgb(1, 1, 1));

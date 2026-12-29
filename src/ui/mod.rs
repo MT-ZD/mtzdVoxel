@@ -44,16 +44,15 @@ pub struct CtxMenu {
     pub pick: Option<crate::viewport::Pick>,
 }
 
-/// New Document dialog.
+/// New Document settings (on the start screen, which + / Ctrl+N open).
 pub struct NewDocState {
-    pub open: bool,
     /// Voxels per meter.
     pub vpm: u32,
 }
 
 impl Default for NewDocState {
     fn default() -> Self {
-        NewDocState { open: false, vpm: 16 }
+        NewDocState { vpm: 16 }
     }
 }
 
@@ -107,6 +106,9 @@ pub struct UiState {
     pub hover_ref: Option<f32>,
     /// When the colours were last swapped (the colour chips flash).
     pub swap_flash: f64,
+    /// What the box being dragged holds: the box, camera and X-ray it was
+    /// worked out for, and the text shown beside it.
+    pub box_info: Option<(egui::Rect, crate::camera::Camera, bool, String)>,
 }
 
 impl Default for UiState {
@@ -143,6 +145,7 @@ impl Default for UiState {
             pointer: None,
             hover_ref: None,
             swap_flash: -10.0,
+            box_info: None,
         }
     }
 }
@@ -419,6 +422,11 @@ impl App {
             if matches!(&self.drag, Drag::Rotate(r) if r.modal) && !p.mods.command {
                 let pointer = ctx.input(|i| i.pointer.hover_pos());
                 self.rotate_key_event(p.key, pointer);
+                continue;
+            }
+            // Quick Sketch under way: Esc, Enter, the typed height.
+            if matches!(self.drag, Drag::Quick(_)) && !p.mods.command {
+                self.quick_key(p.key);
                 continue;
             }
             // While grabbing: axis / plane locks, typed distance, Enter, Esc.

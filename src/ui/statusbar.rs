@@ -10,7 +10,8 @@ use crate::app::{App, Tool};
 fn modifier_hints(t: Tool) -> &'static [(&'static str, &'static str)] {
     match t {
         Tool::Select => &[("Shift", "add to selection"), (crate::commands::CTRL_NAME, "remove from selection")],
-        Tool::Build | Tool::Paint | Tool::Plane | Tool::Fill => &[("Alt", "pick colour")],
+        Tool::Fill => &[("Shift", "contiguous ↔ every match"), ("Alt", "pick colour")],
+        Tool::Build | Tool::Paint | Tool::Plane => &[("Alt", "pick colour")],
         _ => &[],
     }
 }
@@ -21,7 +22,7 @@ fn pixel_hints(t: crate::pixel::Tool) -> &'static [(&'static str, &'static str)]
         Tool::Pencil | Tool::Eraser => &[("Shift", "line from the last point"), ("Alt", "pick colour")],
         Tool::Line => &[("Shift", "45° steps"), ("Alt", "pick colour")],
         Tool::Rect | Tool::Ellipse => &[("Shift", "square / circle"), ("Alt", "pick colour")],
-        Tool::Fill => &[("Alt", "pick colour")],
+        Tool::Fill => &[("Shift", "contiguous ↔ every match"), ("Alt", "pick colour")],
         _ => &[],
     }
 }
@@ -144,7 +145,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.add_space(10.0);
             } else if !any_held {
                 ui.label(RichText::new(app.tool.icon()).size(13.0).color(TEXT_DIM));
-                let hint = app.tool.hint().split(" · ").take(3).collect::<Vec<_>>().join(" · ");
+                let full = if app.tool == crate::app::Tool::QuickSketch && app.quick_paint {
+                    if app.paint_faces { "Paint mode: click a corner on the model, then the opposite corner (or drag) · the faces under it take the primary colour · Shift: square" } else { "Paint mode: click a corner on the model, then the opposite corner (or drag) · then move into the face to paint deeper, click to apply · Shift: square" }
+                } else {
+                    app.tool.hint()
+                };
+                let hint = full.split(" · ").take(3).collect::<Vec<_>>().join(" · ");
                 ui.add(egui::Label::new(RichText::new(hint).size(theme::FONT_SM).color(TEXT_DIM)).wrap_mode(egui::TextWrapMode::Extend));
                 ui.add_space(10.0);
             }

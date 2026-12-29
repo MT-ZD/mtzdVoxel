@@ -191,17 +191,46 @@ func convert_csg(csg: CSGShape3D, path: String, vpm: int, replace: bool, open: b
 	efs.scan()
 	if not replace:
 		return
-	# Wait for the editor to find and import the new file.
+	# Wait until the editor has imported the new file, including the
+	# importer's own second pass for the atlas it extracts. Loading it any
+	# earlier fails (the .import file written above is already there) and
+	# races the import.
 	var tree := EditorInterface.get_base_control().get_tree()
-	for i in 240:
+	var ready := 0
+	for i in 480:
 		await tree.create_timer(0.25).timeout
-		if not efs.is_scanning() and ResourceLoader.exists(path, "PackedScene"):
+		if not is_instance_valid(csg) or not csg.is_inside_tree():
+			_error("%s was saved, but the CSG node left the scene before it was imported, so nothing was replaced." % path)
+			return
+		ready = ready + 1 if is_imported(path) else 0
+		if ready >= 3:
 			break
-	var scene := load(path) as PackedScene
-	if scene == null or not is_instance_valid(csg) or not csg.is_inside_tree():
-		_error("%s was written, but couldn't be placed in the scene." % path)
+	if ready < 3:
+		_error("%s was saved, but Godot hasn't finished importing it. Once it shows in the FileSystem dock, drag it into the scene." % path)
+		return
+	var scene := ResourceLoader.load(path, "PackedScene") as PackedScene
+	if scene == null:
+		_error("%s was saved, but Godot couldn't load it (see the Output panel). Drag it from the FileSystem dock into the scene." % path)
 		return
 	replace_node(csg, scene)
+
+
+## Whether the editor has finished importing the model at `path`: not
+## busy, the file known as a scene, its imported copy written and no
+## follow-up import pending.
+static func is_imported(path: String) -> bool:
+	var efs := EditorInterface.get_resource_filesystem()
+	if efs.is_scanning() or efs.is_importing() or efs.get_file_type(path) != "PackedScene":
+		return false
+	var cfg := ConfigFile.new()
+	if cfg.load(path + ".import") != OK:
+		return false
+	var dest: String = cfg.get_value("remap", "path", "")
+	if dest.is_empty() or not FileAccess.file_exists(dest):
+		return false
+	var pending := ConfigFile.new()
+	pending.load(Importer.PENDING)
+	return not pending.get_value("pending", path, false)
 
 
 ## Write the CSG result as an OBJ and turn it into `path`. Returns an error

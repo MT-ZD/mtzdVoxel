@@ -99,6 +99,34 @@ fn lift_from(vol: &Volume, cells: &[IVec3]) -> Vec<(IVec3, Color, [Color; 6])> {
         .collect()
 }
 
+/// The volume's voxels grouped into face-connected parts, biggest first.
+pub fn loose_parts(vol: &Volume) -> Vec<Vec<IVec3>> {
+    let mut left: HashSet<IVec3> = HashSet::new();
+    vol.for_each(|p, _| {
+        left.insert(p);
+    });
+    let mut cells: Vec<IVec3> = left.iter().copied().collect();
+    cells.sort_by_key(|c| (c.y, c.z, c.x));
+    let mut parts = Vec::new();
+    for start in cells {
+        if !left.remove(&start) {
+            continue;
+        }
+        let (mut part, mut stack) = (Vec::new(), vec![start]);
+        while let Some(c) = stack.pop() {
+            part.push(c);
+            for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                if left.remove(&(c + d)) {
+                    stack.push(c + d);
+                }
+            }
+        }
+        parts.push(part);
+    }
+    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    parts
+}
+
 fn lift(doc: &Document, cells: &[(u64, IVec3)]) -> Vec<Lifted> {
     cells
         .iter()
@@ -180,6 +208,17 @@ impl App {
     /// all of them with X-ray, otherwise only the ones in view.
     pub fn box_select(&mut self, r: Rect, mode: SelMode) {
         let xray = self.ui.xray;
+        let picked = self.box_pick(r);
+        let n = picked.len();
+        self.combine_selection(picked, mode);
+        if n == 0 && mode == SelMode::Replace {
+            self.notify(if xray { "No voxels in the box" } else { "No visible voxels in the box (Z: X-ray selects through)" });
+        }
+    }
+
+    /// The voxels a box select over `r` would take.
+    pub fn box_pick(&self, r: Rect) -> Vec<(u64, IVec3)> {
+        let xray = self.ui.xray;
         let mut cand: Vec<(u64, IVec3, egui::Pos2)> = Vec::new();
         for o in self.doc.objects.iter().filter(|o| o.visible && !o.locked) {
             let off = o.offset;
@@ -195,7 +234,7 @@ impl App {
                 }
             });
         }
-        let picked: Vec<(u64, IVec3)> = if xray {
+        if xray {
             cand.into_iter().map(|(id, p, _)| (id, p)).collect()
         } else {
             // Visible: the first thing a ray through the voxel's centre hits.
@@ -206,12 +245,41 @@ impl App {
                 .filter(|(id, p, ray)| crate::viewport::pick_in(doc, ray).is_some_and(|h| h.obj == Some(*id) && h.hit.plane.is_none() && doc.get(*id).is_some_and(|o| h.hit.cell - o.offset == *p)))
                 .map(|(id, p, _)| (id, p))
                 .collect()
-        };
-        let n = picked.len();
-        self.combine_selection(picked, mode);
-        if n == 0 && mode == SelMode::Replace {
-            self.notify(if xray { "No voxels in the box" } else { "No visible voxels in the box (Z: X-ray selects through)" });
         }
+    }
+
+    /// Size of the box around `cells` in voxels, in display order
+    /// (X, Y, Z with Z up).
+    pub fn voxel_extent(&self, cells: &[(u64, IVec3)]) -> Option<IVec3> {
+        let mut it = cells.iter().filter_map(|(id, c)| Some(*c + self.doc.get(*id)?.offset));
+        let first = it.next()?;
+        let (lo, hi) = it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        let d = hi - lo + IVec3::ONE;
+        Some(IVec3::new(d.x, d.z, d.y))
+    }
+
+    /// "12 voxels · 4 × 3 × 1" for a set of voxels.
+    pub fn describe_voxels(&self, cells: &[(u64, IVec3)]) -> String {
+        let n = cells.len();
+        let mut s = format!("{n} voxel{}", if n == 1 { "" } else { "s" });
+        if let Some(d) = self.voxel_extent(cells) {
+            s += &format!(" · {} × {} × {}", d.x, d.y, d.z);
+        }
+        s
+    }
+
+    /// Objects a box over `r` would take (Objects mode).
+    pub fn box_pick_objects(&self, r: Rect) -> Vec<u64> {
+        self.doc
+            .objects
+            .iter()
+            .filter(|o| o.visible)
+            .filter_map(|o| {
+                let (lo, hi) = o.world_bounds()?;
+                let q = self.project((lo + hi).as_vec3() * 0.5)?;
+                r.contains(q).then_some(o.id)
+            })
+            .collect()
     }
 
     /// Click: the voxel under the pointer (toggles with Shift).
@@ -258,17 +326,7 @@ impl App {
 
     /// Box in Objects mode: objects whose middle is inside the box.
     pub fn box_select_objects(&mut self, r: Rect, mode: SelMode) {
-        let inside: Vec<u64> = self
-            .doc
-            .objects
-            .iter()
-            .filter(|o| o.visible)
-            .filter_map(|o| {
-                let (lo, hi) = o.world_bounds()?;
-                let q = self.project((lo + hi).as_vec3() * 0.5)?;
-                r.contains(q).then_some(o.id)
-            })
-            .collect();
+        let inside = self.box_pick_objects(r);
         match mode {
             SelMode::Replace => self.selected = inside,
             SelMode::Add => {
@@ -349,6 +407,130 @@ impl App {
         self.set_voxel_selection(Vec::new());
     }
 
+    /// Rip the selected voxels (with their painted faces) out into a new
+    /// object per source object, in place; `copy` leaves the originals.
+    /// The new objects become selected, and so do their voxels, so they can
+    /// be moved straight away. A source left empty is removed.
+    pub fn separate_voxels(&mut self, copy: bool) {
+        let cells: Vec<(u64, IVec3)> = self.live_voxel_selection().into_iter().filter(|(id, _)| self.doc.get(*id).is_some_and(|o| !o.locked)).collect();
+        if cells.is_empty() {
+            self.notify("Select some voxels first (Select tool in Voxels mode)");
+            return;
+        }
+        self.checkpoint(if copy { "Copy to New Object" } else { "Separate Voxels" });
+        let mut by_obj: Vec<(u64, Vec<IVec3>)> = Vec::new();
+        for (id, c) in cells {
+            match by_obj.iter_mut().find(|(o, _)| *o == id) {
+                Some((_, v)) => v.push(c),
+                None => by_obj.push((id, vec![c])),
+            }
+        }
+        let (mut new_ids, mut new_sel, mut removed, mut n) = (Vec::new(), Vec::new(), 0, 0);
+        for (id, list) in by_obj {
+            let Some(i) = self.doc.index_of(id) else { continue };
+            let name = self.doc.fresh_name(&format!("{} part", self.doc.objects[i].name));
+            let mut part = crate::document::Object::new(self.doc.alloc_id(), name);
+            let src = &self.doc.objects[i];
+            part.offset = src.offset;
+            for (c, color, faces) in lift_from(&src.vol, &list) {
+                part.vol.set(c, color);
+                for (d, f) in faces.iter().enumerate() {
+                    if *f != 0 {
+                        part.vol.set_face(c, d, *f);
+                    }
+                }
+                new_sel.push((part.id, c));
+                n += 1;
+            }
+            new_ids.push(part.id);
+            let src = &mut self.doc.objects[i];
+            if !copy {
+                for c in &list {
+                    src.vol.set(*c, 0);
+                }
+            }
+            let empty = src.vol.is_empty();
+            self.doc.objects.insert(i + 1, part);
+            if empty {
+                self.doc.objects.remove(i);
+                removed += 1;
+            }
+        }
+        self.selected = new_ids.clone();
+        self.set_voxel_selection(new_sel);
+        self.dirty = true;
+        let what = if new_ids.len() == 1 { "a new object" } else { "new objects" };
+        let verb = if copy { "Copied" } else { "Separated" };
+        let vox = if n == 1 { "1 voxel".to_string() } else { format!("{n} voxels") };
+        self.notify(if removed > 0 { format!("{verb} {vox} into {what} (the emptied object was removed)") } else { format!("{verb} {vox} into {what}") });
+    }
+
+    /// Split every selected, unlocked object into one object per loose part
+    /// (voxels joined face to face). The biggest part stays in the original
+    /// object, keeping its name and origin; the rest become new objects in
+    /// place, carrying their painted faces and any planes touching them.
+    pub fn split_loose_parts(&mut self) {
+        let ids: Vec<u64> = self.selected.iter().copied().filter(|id| self.doc.get(*id).is_some_and(|o| !o.locked && !o.vol.is_empty())).collect();
+        if ids.is_empty() {
+            self.notify("Select an unlocked object with voxels first");
+            return;
+        }
+        let plans: Vec<(u64, Vec<Vec<IVec3>>)> = ids.iter().filter_map(|id| Some((*id, loose_parts(&self.doc.get(*id)?.vol)))).filter(|(_, p)| p.len() > 1).collect();
+        if plans.is_empty() {
+            self.notify(if ids.len() == 1 { "This object is already in one piece" } else { "These objects are already in one piece each" });
+            return;
+        }
+        self.checkpoint("Split Loose Parts");
+        let mut result = ids.clone();
+        let mut made = 0;
+        for (id, parts) in plans {
+            let Some(i) = self.doc.index_of(id) else { continue };
+            let owner: HashMap<IVec3, usize> = parts.iter().enumerate().skip(1).flat_map(|(k, cells)| cells.iter().map(move |c| (*c, k - 1))).collect();
+            let base = format!("{} part", self.doc.objects[i].name);
+            let mut new: Vec<crate::document::Object> = Vec::new();
+            for cells in &parts[1..] {
+                let taken = |n: &String| self.doc.objects.iter().any(|o| &o.name == n) || self.doc.sketches.iter().any(|s| &s.name == n) || new.iter().any(|o| &o.name == n);
+                let name = (1..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap();
+                let mut part = crate::document::Object::new(self.doc.alloc_id(), name);
+                let src = &self.doc.objects[i];
+                part.offset = src.offset;
+                for (c, color, faces) in lift_from(&src.vol, cells) {
+                    part.vol.set(c, color);
+                    for (d, f) in faces.iter().enumerate() {
+                        if *f != 0 {
+                            part.vol.set_face(c, d, *f);
+                        }
+                    }
+                }
+                new.push(part);
+            }
+            let src = &mut self.doc.objects[i];
+            let mut planes = Vec::new();
+            src.vol.for_each_plane(|k, c| {
+                let (a, b) = k.sides();
+                if let Some(&p) = owner.get(&a).or(owner.get(&b)) {
+                    planes.push((k, c, p));
+                }
+            });
+            for (k, c, p) in planes {
+                src.vol.set_plane(k, 0);
+                new[p].vol.set_plane(k, c);
+            }
+            for c in owner.keys() {
+                src.vol.set(*c, 0);
+            }
+            made += new.len();
+            for (n, part) in new.into_iter().enumerate() {
+                result.push(part.id);
+                self.doc.objects.insert(i + 1 + n, part);
+            }
+        }
+        self.selected = result;
+        self.set_voxel_selection(Vec::new());
+        self.dirty = true;
+        self.notify(format!("Split off {made} loose part{}", if made == 1 { "" } else { "s" }));
+    }
+
     /// World cells of the selection, offset by `d` (for the highlight).
     pub fn selection_world_cells(&self, cells: &[(u64, IVec3)], d: IVec3) -> Vec<IVec3> {
         cells.iter().filter_map(|(id, c)| self.doc.get(*id).filter(|o| o.visible).map(|o| *c + o.offset + d)).collect()
@@ -376,5 +558,70 @@ mod tests {
         assert!(v.solid(IVec3::X));
         let out = moved_volumes(&doc, &[(id, IVec3::ZERO)], IVec3::new(0, 0, 5), true);
         assert!(out[0].1.solid(IVec3::ZERO));
+    }
+
+    #[test]
+    fn split_loose_parts_keeps_the_biggest() {
+        let mut a = App::new(egui::Context::default(), None);
+        let id = a.doc.objects[0].id;
+        a.doc.objects[0].offset = IVec3::new(0, 0, 4);
+        let v = &mut a.doc.objects[0].vol;
+        for x in 0..3 {
+            v.set(IVec3::new(x, 0, 0), crate::voxel::rgb(10, 20, 30));
+        }
+        v.set(IVec3::new(5, 0, 0), crate::voxel::rgb(1, 2, 3));
+        v.set_face(IVec3::new(5, 0, 0), 2, crate::voxel::rgb(200, 0, 0));
+        v.set(IVec3::new(6, 1, 0), crate::voxel::rgb(4, 5, 6)); // edge contact only: its own part
+        let k = crate::voxel::PlaneKey { axis: 1, pos: IVec3::new(5, 1, 0) };
+        v.set_plane(k, crate::voxel::rgb(9, 9, 9));
+        a.selected = vec![id];
+        a.split_loose_parts();
+        assert_eq!(a.doc.objects.len(), 3);
+        assert_eq!(a.doc.objects[0].id, id);
+        assert_eq!(a.doc.objects[0].vol.voxel_count(), 3);
+        assert_eq!(a.doc.objects[0].vol.plane_count(), 0);
+        let p = a.doc.objects.iter().find(|o| o.vol.solid(IVec3::new(5, 0, 0))).unwrap();
+        assert_eq!(p.offset, IVec3::new(0, 0, 4), "stays in place");
+        assert_eq!(p.vol.voxel_count(), 1);
+        assert_eq!(p.vol.face_color(IVec3::new(5, 0, 0), 2), crate::voxel::rgb(200, 0, 0));
+        assert_eq!(p.vol.plane(k), crate::voxel::rgb(9, 9, 9), "the plane goes with the voxel it touches");
+        assert_eq!(a.selected.len(), 3);
+        assert_eq!(a.doc.voxel_count(), 5);
+        a.undo();
+        assert_eq!(a.doc.objects.len(), 1);
+    }
+
+    #[test]
+    fn separate_rips_voxels_into_a_new_object() {
+        let mut a = App::new(egui::Context::default(), None);
+        let id = a.doc.objects[0].id;
+        a.doc.objects[0].offset = IVec3::new(3, 0, 0);
+        let v = &mut a.doc.objects[0].vol;
+        v.set(IVec3::ZERO, crate::voxel::rgb(10, 20, 30));
+        v.set(IVec3::X, crate::voxel::rgb(1, 2, 3));
+        v.set_face(IVec3::X, 2, crate::voxel::rgb(200, 0, 0));
+        a.set_voxel_selection(vec![(id, IVec3::X)]);
+        a.separate_voxels(false);
+        assert_eq!(a.doc.objects.len(), 2);
+        let part = &a.doc.objects[1];
+        assert_eq!(a.selected, vec![part.id]);
+        assert_eq!(part.offset, IVec3::new(3, 0, 0), "stays where it was");
+        assert_eq!(part.vol.get(IVec3::X), crate::voxel::rgb(1, 2, 3));
+        assert_eq!(part.vol.face_color(IVec3::X, 2), crate::voxel::rgb(200, 0, 0));
+        assert_eq!(part.vol.voxel_count(), 1);
+        assert!(!a.doc.objects[0].vol.solid(IVec3::X));
+        assert!(a.doc.objects[0].vol.solid(IVec3::ZERO));
+        assert_eq!(a.vox_sel, vec![(part.id, IVec3::X)]);
+        // Copy keeps the original; ripping everything removes the source.
+        let pid = part.id;
+        a.separate_voxels(true);
+        assert_eq!(a.doc.objects.len(), 3);
+        assert!(a.doc.get(pid).unwrap().vol.solid(IVec3::X));
+        a.set_voxel_selection(vec![(id, IVec3::ZERO)]);
+        a.separate_voxels(false);
+        assert!(a.doc.get(id).is_none());
+        assert_eq!(a.doc.objects.len(), 3);
+        a.undo();
+        assert!(a.doc.get(id).is_some());
     }
 }

@@ -81,6 +81,12 @@ fn pixel_buttons(app: &mut App, ui: &mut Ui) {
     if widgets::tip_long(r, "Model colours under transparency", None, "Transparent pixels show the checkerboard with the voxels' own colours faded over it (what the model shows there). Off: just the checkerboard").clicked() {
         app.settings.pixel_underlay = !app.settings.pixel_underlay;
     }
+    if app.pixel_stack().is_some_and(|s| matches!(s.patch.kind, crate::patch::Kind::Project { .. })) {
+        let r = widgets::icon_button_sized(ui, icon::STACK, true, app.settings.pixel_depth_shade, size, theme::ICON);
+        if widgets::tip_long(r, "Shade projection depth", None, "Faces further back are shaded darker so steps and holes show. Off: the true colours").clicked() {
+            app.settings.pixel_depth_shade = !app.settings.pixel_depth_shade;
+        }
+    }
     let r = widgets::icon_button_sized(ui, icon::GRID_FOUR, true, app.settings.pixel_grid, size, theme::ICON);
     if widgets::tip(r, "Pixel grid", Some(&format!("{}+'", crate::commands::CTRL_NAME))).clicked() {
         app.settings.pixel_grid = !app.settings.pixel_grid;

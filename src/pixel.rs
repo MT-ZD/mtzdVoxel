@@ -671,10 +671,11 @@ pub enum Tool {
     Select,
     Lasso,
     Wand,
+    Ruler,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 10] = [Tool::Pencil, Tool::Eraser, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Fill, Tool::Picker, Tool::Select, Tool::Lasso, Tool::Wand];
+    pub const ALL: [Tool; 11] = [Tool::Pencil, Tool::Eraser, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Fill, Tool::Picker, Tool::Select, Tool::Lasso, Tool::Wand, Tool::Ruler];
 
     /// The selection tools: they share the transform box.
     pub fn selects(self) -> bool {
@@ -693,6 +694,7 @@ impl Tool {
             Tool::Select => "Select",
             Tool::Lasso => "Lasso",
             Tool::Wand => "Magic Wand",
+            Tool::Ruler => "Ruler",
         }
     }
 
@@ -709,6 +711,7 @@ impl Tool {
             Tool::Select => i::SELECTION,
             Tool::Lasso => i::LASSO,
             Tool::Wand => i::MAGIC_WAND,
+            Tool::Ruler => i::RULER,
         }
     }
 
@@ -725,6 +728,7 @@ impl Tool {
             Tool::Select => Key::M,
             Tool::Lasso => Key::Q,
             Tool::Wand => Key::W,
+            Tool::Ruler => Key::R,
         }
     }
 
@@ -739,6 +743,7 @@ impl Tool {
             Tool::Picker => "Click to pick the colour you see (right button: secondary colour)",
             Tool::Select => "Drag to select (Shift adds, Alt subtracts, both intersect) · drag inside to move (Ctrl copies) · handles scale (Shift keeps the shape, Alt from the centre) · just outside a corner turns (Shift: 15°) · Enter applies, Esc cancels · right-click for more",
             Tool::Lasso => "Draw around the pixels to select (Shift adds, Alt subtracts, both intersect) · drag inside to move · right-click for more",
+            Tool::Ruler => "Drag to measure between pixel corners (Shift: 45° steps) · drag an end or the line to adjust · Esc or right-click clears",
             Tool::Wand => "Click a colour to select its pixels (Shift adds, Alt subtracts, both intersect) · drag inside to move · right-click for more",
         }
     }
@@ -767,6 +772,9 @@ pub enum Drag {
     Select { start: [i32; 2], mode: SelMode },
     /// Lasso: the points so far (canvas units).
     Lasso { pts: Vec<[f32; 2]>, mode: SelMode },
+    /// The ruler: moving one end (`end`), or all of it from `grab`
+    /// (where the line was picked up) and `orig` (its ends then).
+    Ruler { end: Option<usize>, grab: [f32; 2], orig: [[f32; 2]; 2] },
     /// Panning the canvas.
     Pan,
     /// Orbiting the 3D preview.
@@ -829,6 +837,8 @@ pub struct Session {
     /// Its patch, to rebuild it if an undo removes it.
     pub patch: Option<Patch>,
     pub tool: Tool,
+    /// The Ruler's ends (canvas units, on pixel corners).
+    pub ruler: Option<[[f32; 2]; 2]>,
     pub size: u32,
     pub mirror: [bool; 2],
     pub filled: bool,
@@ -1164,6 +1174,7 @@ impl Default for Session {
             stack: None,
             patch: None,
             tool: Tool::Pencil,
+            ruler: None,
             size: 1,
             mirror: [false; 2],
             filled: false,

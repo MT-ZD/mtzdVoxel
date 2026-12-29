@@ -28,7 +28,6 @@ struct Previews(HashMap<PathBuf, Option<TextureHandle>>);
 impl App {
     /// Create the document described by the New Document settings.
     pub fn create_new_document(&mut self) {
-        self.ui.new_doc.open = false;
         self.ui.welcome_open = false;
         self.tab_for_new();
         self.new_document();

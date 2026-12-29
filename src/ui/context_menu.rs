@@ -63,7 +63,12 @@ fn contents(app: &mut App, ui: &mut Ui) {
         });
         ui.separator();
     }
-    cmd_items(ui, app, &[Cmd::NewObject, Cmd::Duplicate, Cmd::MergeObjects, Cmd::Delete]);
+    if !objects && app.select_voxels && !app.vox_sel.is_empty() {
+        cmd_items(ui, app, &[Cmd::SeparateVoxels, Cmd::CopyVoxelsToObject]);
+        cmd_items(ui, app, &[Cmd::SetOrigin, Cmd::SetOriginBottom]);
+        ui.separator();
+    }
+    cmd_items(ui, app, &[Cmd::NewObject, Cmd::Duplicate, Cmd::MergeObjects, Cmd::SplitLooseParts, Cmd::Delete]);
     ui.separator();
     submenu(ui, icon::ARROWS_CLOCKWISE, "Transform", |ui| {
         ui.set_min_width(220.0);
@@ -72,6 +77,8 @@ fn contents(app: &mut App, ui: &mut Ui) {
         cmd_items(ui, app, &[Cmd::FlipX, Cmd::FlipY, Cmd::FlipZ]);
         ui.separator();
         cmd_items(ui, app, &[Cmd::DropToGround, Cmd::Hollow]);
+        ui.separator();
+        cmd_items(ui, app, &[Cmd::SetOrigin, Cmd::SetOriginBottom, Cmd::ClearOrigin]);
     });
     ui.separator();
     cmd_items(ui, app, &[Cmd::ToggleHidden, Cmd::ToggleLocked, Cmd::Rename]);

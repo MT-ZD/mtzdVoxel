@@ -20,6 +20,7 @@ pub enum Tool {
     Select,
     Build,
     BuildUp,
+    QuickSketch,
     Erase,
     Paint,
     Fill,
@@ -39,6 +40,7 @@ impl Tool {
             Tool::Select => icon::CURSOR,
             Tool::Build => icon::CUBE,
             Tool::BuildUp => icon::STACK_PLUS,
+            Tool::QuickSketch => icon::SELECTION_PLUS,
             Tool::Erase => icon::ERASER,
             Tool::Paint => icon::PAINT_BRUSH,
             Tool::Fill => icon::PAINT_BUCKET,
@@ -58,6 +60,7 @@ impl Tool {
             Tool::Select => "Select & Move",
             Tool::Build => "Build",
             Tool::BuildUp => "Build Up",
+            Tool::QuickSketch => "Quick Sketch",
             Tool::Erase => "Erase",
             Tool::Paint => "Paint",
             Tool::Fill => "Fill",
@@ -77,9 +80,10 @@ impl Tool {
             Tool::Select => "Click or drag a box to select · G moves (X / Y / Z lock) · Drag the gizmo arrows / squares · Right-drag orbits",
             Tool::Build => "Click or drag to add voxels · Ctrl+click erases · Hold the right button to fly (W A S D) · The stroke stays on the layer it started on · [ and ] change the size",
             Tool::BuildUp => "Click a face to add a layer on the connected same-coloured faces · Drag outward for more layers, inward to dig · Right-click removes a layer",
+            Tool::QuickSketch => "Click a corner on a face or the ground, then the opposite corner (or drag) · Then move to raise it in layers (into the face digs), click to apply · Shift: square · Type the height · Esc cancels",
             Tool::Erase => "Click or drag to remove voxels or planes · A stroke stays on the layer it starts on · [ and ] change the size",
             Tool::Paint => "Click or drag to recolour voxels, single faces or planes · Shift+click paints a straight line from the last stroke · [ and ] change the size",
-            Tool::Fill => "Click to recolour the connected area of the same colour",
+            Tool::Fill => "Click to recolour the connected area of the same colour; Shift+click replaces that colour everywhere in the object",
             Tool::Picker => "Click a voxel or plane to pick its colour (once, then back to the previous tool)",
             Tool::Plane => "Click or drag to draw zero-thickness planes · On a face or plane they lie flat on it · Ctrl+click erases · Hold the right button to fly (W A S D)",
             Tool::SketchSelect => "Click a point, line or circle to pick it (Shift adds), inside a shape to select it · Drag to move · O T D… constrain the picks · K construction · Del deletes",
@@ -148,6 +152,8 @@ pub enum Drag {
     /// Build Up: `region` (local cells of one flat same-coloured face
     /// patch facing `dir`) grows by `layers` (negative digs in); `base` is
     /// the document before.
+    /// Quick Sketch: a rectangle on a face, then its height.
+    Quick(Box<crate::quick_sketch::Quick>),
     BuildUp { base: Box<crate::document::Document>, obj: u64, region: Vec<IVec3>, dir: usize, grab: Vec3, start: i32, layers: i32, button: egui::PointerButton },
     /// Moving the selection (G or the move gizmo).
     Grab(Box<crate::grab::Grab>),
@@ -239,6 +245,7 @@ pub struct App {
     pub doc: Document,
     pub history: History,
     pub meshes: MeshCache,
+    pub stray: crate::stray::Cache,
     /// Selected objects; the first is the active one.
     pub selected: Vec<u64>,
     pub camera: Camera,
@@ -260,6 +267,11 @@ pub struct App {
     pub plane_axis: Option<u8>,
     /// Paint and Fill work on single faces instead of whole voxels.
     pub paint_faces: bool,
+    /// Quick Sketch paints the surface instead of building.
+    pub quick_paint: bool,
+    /// Fill recolours the connected region (true) or every match of the
+    /// clicked colour in the object (replace colour). Shift flips it.
+    pub fill_contiguous: bool,
     /// Self-update from GitHub Releases (Windows CI builds).
     pub updater: crate::update::Updater,
     /// Triangle counts for the status bar.
@@ -316,6 +328,7 @@ impl App {
             doc: Document::new(16),
             history: History::default(),
             meshes: MeshCache::default(),
+            stray: Default::default(),
             selected: Vec::new(),
             camera: Camera::default(),
             view_ready: false,
@@ -331,6 +344,8 @@ impl App {
             plane_lift: 0,
             plane_axis: None,
             paint_faces: false,
+            quick_paint: false,
+            fill_contiguous: true,
             updater: Default::default(),
             tris: Default::default(),
             ref_selected: false,
@@ -452,6 +467,9 @@ impl App {
 
     pub fn set_tool(&mut self, t: Tool) {
         self.ui.surface_pick = false;
+        if t != self.tool && matches!(self.drag, Drag::Quick(_)) {
+            self.quick_finish(true);
+        }
         if t == self.tool {
             // Pressing the eyedropper again cancels it.
             if t == Tool::Picker {
@@ -723,7 +741,7 @@ impl App {
                 }
             }
         }
-        if std::env::var("MTZD_WELCOME").is_ok() && self.history.undo.is_empty() && !self.ui.new_doc.open {
+        if std::env::var("MTZD_WELCOME").is_ok() && self.history.undo.is_empty() {
             self.ui.welcome_open = true;
         }
         if let Ok(q) = std::env::var("MTZD_PALETTE") {

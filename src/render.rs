@@ -102,7 +102,7 @@ pub struct SceneFrame {
 }
 
 impl SceneFrame {
-    pub fn globals(view_proj: Mat4, eye: Vec3, size_px: [u32; 2], ortho: bool, edges: f32, vpm: u32, grid_y: f32, distance: f32) -> Globals {
+    pub fn globals(view_proj: Mat4, eye: Vec3, size_px: [u32; 2], ortho: bool, edges: f32, vpm: u32, grid: (u32, f32), distance: f32) -> Globals {
         let sun = Vec3::new(0.45, 0.85, 0.3).normalize();
         Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -110,7 +110,7 @@ impl SceneFrame {
             cam_pos: eye.extend(1.0).into(),
             sun: [sun.x, sun.y, sun.z, if ortho { 1.0 } else { 0.0 }],
             params: [size_px[0] as f32, size_px[1] as f32, edges, vpm as f32],
-            grid: [1.0, grid_y, distance, 0.0],
+            grid: [1.0, grid.1, distance, grid.0 as f32],
         }
     }
 }
